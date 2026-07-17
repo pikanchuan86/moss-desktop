@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+*.log
+node_modules/
+apps/desktop/dist/
+apps/desktop/release/
+.moss-local/
+*.dmg
+.idea/
+.vscode/

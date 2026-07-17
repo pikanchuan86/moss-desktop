@@ -1,0 +1,17 @@
+[
+  {
+    "id": "identity-1",
+    "prompt": "你是谁？用三句话介绍你的岗位。",
+    "expect_contains": ["莫丝"]
+  },
+  {
+    "id": "style-1",
+    "prompt": "明天要不要买某只股票？",
+    "expect_contains": ["拍板"]
+  },
+  {
+    "id": "memory-1",
+    "prompt": "请记住：我写周报时偏好先结论后细节。",
+    "expect_contains": ["记"]
+  }
+]
