@@ -1,4 +1,4 @@
-"""桌面工具:联网检索 + 本机记忆读写。"""
+"""桌面工具:联网检索 + 本机记忆 + 本机控制桥。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 
 import httpx
 
+from desktop_control import CONTROL_TOOLS, ControlError, control_dispatch
 from settings import PROXY_URL, TAVILY_KEY
 from store import list_memory, upsert_memory
 
@@ -129,12 +130,21 @@ async def memory_list(limit: int = 20) -> str:
     return "\n".join(f"- [{m['kind']}] {m['content']}" for m in items)
 
 
+async def _wrap_control(coro):
+    try:
+        return await coro
+    except ControlError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 async def tools_for_intent(_intent: str = "normal"):
-    specs = list(_WEB_TOOLS)
+    specs = list(_WEB_TOOLS) + list(CONTROL_TOOLS)
     dispatch = {
         "web_search": lambda a: web_search(a.get("query", ""), a.get("max_results", 5)),
         "web_fetch": lambda a: web_fetch(a.get("url", "")),
         "memory_write": lambda a: memory_write(a.get("content", ""), a.get("kind", "note")),
         "memory_list": lambda a: memory_list(a.get("limit", 20)),
     }
+    for name, fn in control_dispatch().items():
+        dispatch[name] = lambda a, _fn=fn: _wrap_control(_fn(a))
     return specs, dispatch

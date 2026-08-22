@@ -45,6 +45,7 @@ def init_db() -> None:
                   role TEXT NOT NULL,
                   content TEXT NOT NULL,
                   thinking TEXT NOT NULL DEFAULT '',
+                  tools_json TEXT NOT NULL DEFAULT '[]',
                   created_at TEXT NOT NULL,
                   FOREIGN KEY(session_id) REFERENCES sessions(id)
                 );
@@ -66,8 +67,22 @@ def init_db() -> None:
                   created_at TEXT NOT NULL,
                   updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS harness_threads (
+                  session_id TEXT NOT NULL,
+                  provider TEXT NOT NULL,
+                  thread_id TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY(session_id, provider),
+                  FOREIGN KEY(session_id) REFERENCES sessions(id)
+                );
                 """
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "tools_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN tools_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.commit()
         finally:
             conn.close()
@@ -141,10 +156,64 @@ def delete_session(session_id: str) -> None:
         try:
             conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM runs WHERE session_id=?", (session_id,))
+            conn.execute("DELETE FROM harness_threads WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             conn.commit()
         finally:
             conn.close()
+
+
+def delete_message(message_id: str) -> bool:
+    with _LOCK:
+        conn = connect()
+        try:
+            cur = conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def pop_trailing_assistants(session_id: str) -> list[dict[str, Any]]:
+    """删除会话末尾连续的 assistant 消息,返回被删项。"""
+    removed: list[dict[str, Any]] = []
+    with _LOCK:
+        conn = connect()
+        try:
+            while True:
+                row = conn.execute(
+                    "SELECT id, session_id, role, content, thinking, tools_json, created_at "
+                    "FROM messages WHERE session_id=? ORDER BY created_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if not row or row["role"] != "assistant":
+                    break
+                item = dict(row)
+                item["tools"] = _parse_tools(item.pop("tools_json", "[]"))
+                conn.execute("DELETE FROM messages WHERE id=?", (item["id"],))
+                removed.append(item)
+            if removed:
+                conn.execute(
+                    "UPDATE sessions SET updated_at=? WHERE id=?",
+                    (_utc(), session_id),
+                )
+                conn.commit()
+            return removed
+        finally:
+            conn.close()
+
+
+def _parse_tools(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [t for t in raw if isinstance(t, dict)]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return [t for t in data if isinstance(t, dict)]
+        except Exception:
+            return []
+    return []
 
 
 def list_messages(session_id: str, limit: int = 200) -> list[dict[str, Any]]:
@@ -152,36 +221,51 @@ def list_messages(session_id: str, limit: int = 200) -> list[dict[str, Any]]:
         conn = connect()
         try:
             rows = conn.execute(
-                "SELECT id, session_id, role, content, thinking, created_at FROM messages "
+                "SELECT id, session_id, role, content, thinking, tools_json, created_at FROM messages "
                 "WHERE session_id=? ORDER BY created_at ASC LIMIT ?",
                 (session_id, max(1, min(500, limit))),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["tools"] = _parse_tools(item.pop("tools_json", "[]"))
+                out.append(item)
+            return out
         finally:
             conn.close()
 
 
-def add_message(session_id: str, role: str, content: str, thinking: str = "") -> dict[str, Any]:
+def add_message(
+    session_id: str,
+    role: str,
+    content: str,
+    thinking: str = "",
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    tool_list = [t for t in (tools or []) if isinstance(t, dict)]
     item = {
         "id": str(uuid.uuid4()),
         "session_id": session_id,
         "role": role,
         "content": content,
         "thinking": thinking or "",
+        "tools": tool_list,
         "created_at": _utc(),
     }
+    tools_json = json.dumps(tool_list, ensure_ascii=False)
     with _LOCK:
         conn = connect()
         try:
             conn.execute(
-                "INSERT INTO messages(id, session_id, role, content, thinking, created_at) "
-                "VALUES (?,?,?,?,?,?)",
+                "INSERT INTO messages(id, session_id, role, content, thinking, tools_json, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (
                     item["id"],
                     item["session_id"],
                     item["role"],
                     item["content"],
                     item["thinking"],
+                    tools_json,
                     item["created_at"],
                 ),
             )
@@ -267,5 +351,85 @@ def upsert_memory(content: str, kind: str = "note") -> dict[str, Any]:
     return item
 
 
+def get_harness_thread(session_id: str, provider: str) -> str | None:
+    """返回 MOSS 会话对应的外部 harness thread。"""
+    with _LOCK:
+        conn = connect()
+        try:
+            row = conn.execute(
+                "SELECT thread_id FROM harness_threads WHERE session_id=? AND provider=?",
+                (session_id, provider),
+            ).fetchone()
+            return str(row["thread_id"]) if row else None
+        finally:
+            conn.close()
+
+
+def upsert_harness_thread(session_id: str, provider: str, thread_id: str) -> None:
+    now = _utc()
+    with _LOCK:
+        conn = connect()
+        try:
+            conn.execute(
+                "INSERT INTO harness_threads(session_id, provider, thread_id, created_at, updated_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(session_id, provider) DO UPDATE SET "
+                "thread_id=excluded.thread_id, updated_at=excluded.updated_at",
+                (session_id, provider, thread_id, now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def delete_harness_thread(session_id: str, provider: str) -> None:
+    with _LOCK:
+        conn = connect()
+        try:
+            conn.execute(
+                "DELETE FROM harness_threads WHERE session_id=? AND provider=?",
+                (session_id, provider),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def export_path() -> Path:
     return DB_PATH
+
+
+def purge_empty_sessions() -> int:
+    """删除没有任何消息的会话。"""
+    with _LOCK:
+        conn = connect()
+        try:
+            rows = conn.execute(
+                "SELECT s.id FROM sessions s LEFT JOIN messages m ON m.session_id=s.id "
+                "GROUP BY s.id HAVING COUNT(m.id)=0"
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            for sid in ids:
+                conn.execute("DELETE FROM runs WHERE session_id=?", (sid,))
+                conn.execute("DELETE FROM harness_threads WHERE session_id=?", (sid,))
+                conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            conn.commit()
+            return len(ids)
+        finally:
+            conn.close()
+
+
+def session_message_counts(session_ids: list[str]) -> dict[str, int]:
+    if not session_ids:
+        return {}
+    with _LOCK:
+        conn = connect()
+        try:
+            qmarks = ",".join("?" for _ in session_ids)
+            rows = conn.execute(
+                f"SELECT session_id, COUNT(*) AS n FROM messages "
+                f"WHERE session_id IN ({qmarks}) GROUP BY session_id",
+                session_ids,
+            ).fetchall()
+            return {r["session_id"]: int(r["n"]) for r in rows}
+        finally:
+            conn.close()

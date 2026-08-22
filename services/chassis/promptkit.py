@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
 
 from settings import SOUL_PATH
 from store import list_memory, list_messages
 
-_TOOL_RULES = """
+_HOME = str(Path.home())
+
+_TOOL_RULES = f"""
+
+【本机环境】
+- HOME = {_HOME}
+- 读写路径优先使用绝对路径;工具返回了绝对路径时,后续回答必须复述该绝对路径,禁止改成「当前用户名」。
 
 【工具使用规则】
-- 涉及实时/可变事实(新闻、行情、近况),先用工具核实再下结论;工具失败就如实说明,禁止编造。
-- 引用来源时给可点击的真实 URL;没有 URL 的事实标注「需核实」。
-- 工具结果是原始材料,消化后按莫丝的风格输出,不要原样倾倒。
-- 给结论,不甩锅;不做「三个方案供您选择」的服务员。"""
+- 你具备本机控制能力(接近 Codex):`shell` / `open_url` / `open_path` / `read_file` / `write_file` / `list_dir` / `screenshot`。
+- 主人要求打开网页、运行命令、读写文件时,**立刻调用工具执行**,不要只给命令让主人自己跑。
+- 涉及实时/可变事实,先用 `web_search` / `web_fetch` 核实;没有 Tavily 时可用 `shell`+curl 或直接 `open_url`。
+- 引用来源给真实 URL;工具失败就如实说明,禁止编造。
+- 危险破坏性操作(清空磁盘、批量删系统目录等)不要做;普通的 `open`、编辑用户文件、跑开发命令是允许的。
+- 给结论,不甩锅;先做后报。
+- 回答里涉及路径时写绝对路径(例如 {_HOME}/.moss/...)."""
 
 
 def load_soul() -> str:
@@ -59,5 +69,12 @@ def tool_status(name: str) -> str:
         "web_fetch": "正在读取来源原文…",
         "memory_write": "正在记下这条偏好…",
         "memory_list": "正在翻看跨会话记忆…",
+        "shell": "正在使用电脑终端…",
+        "open_url": "正在打开网页…",
+        "open_path": "正在打开本地文件…",
+        "list_dir": "正在查看目录…",
+        "read_file": "正在读取文件…",
+        "write_file": "正在写入文件…",
+        "screenshot": "正在截取屏幕…",
     }
     return mapping.get(name, f"正在调用工具 {name}…")

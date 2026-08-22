@@ -129,6 +129,14 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
                 if status != metrics["last_status"]:
                     metrics["last_status"] = status
                     await send({"type": "status", "text": status})
+                await send(
+                    {
+                        "type": "tool",
+                        "name": call["name"],
+                        "text": "running",
+                        "args": call.get("arguments") or {},
+                    }
+                )
                 runner = dispatch.get(call["name"])
                 if runner is None:
                     result_text = f"错误:工具 {call['name']} 不存在。可用工具:{', '.join(dispatch)}"
@@ -143,6 +151,14 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
                             f"错误:{exc if isinstance(exc, ToolError) else '工具执行超时'}。"
                             "请如实告知用户这部分数据暂不可得,不要编造。"
                         )
+                await send(
+                    {
+                        "type": "tool",
+                        "name": call["name"],
+                        "text": "done",
+                        "preview": str(result_text)[:240],
+                    }
+                )
                 messages.append(
                     {
                         "role": "tool",

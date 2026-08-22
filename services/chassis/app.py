@@ -13,7 +13,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from loop import run_loop
-from providers import ProviderError
+from auth_store import describe_auth_readiness
+from codex_harness import (
+    account_state as codex_account_state,
+    close_codex,
+    codex_runtime_available,
+    run_codex,
+    start_chatgpt_login,
+)
+from providers import ProviderError, provider_ready
 from settings import (
     LOOP_PROVIDERS,
     MAX_CONCURRENT_RUNS,
@@ -35,7 +43,10 @@ from store import (
     list_memory,
     list_messages,
     list_sessions,
+    pop_trailing_assistants,
+    purge_empty_sessions,
     rename_session,
+    session_message_counts,
     upsert_memory,
 )
 
@@ -60,22 +71,45 @@ async def _startup():
     init_db()
 
 
+@app.on_event("shutdown")
+async def _shutdown():
+    await close_codex()
+
+
 def authorized(request: Request) -> bool:
     return bool(TOKEN) and request.headers.get("Authorization", "") == f"Bearer {TOKEN}"
 
 
 @app.get("/health")
 async def health():
+    auth = describe_auth_readiness()
+    providers = {}
+    for key, cfg in PROVIDERS.items():
+        if key not in LOOP_PROVIDERS:
+            continue
+        providers[key] = {
+            "label": cfg.get("label") or key,
+            "model": cfg["model"],
+            "ready": (
+                codex_runtime_available()
+                if cfg.get("style") == "codex-app-server"
+                else provider_ready(cfg)
+            ),
+            "auth": cfg.get("auth") or "",
+        }
     return {
         "ok": True,
         "product": "moss",
         "engine": "chassis",
         "loopProviders": sorted(LOOP_PROVIDERS),
         "maxSeconds": MAX_SECONDS,
-        "providers": {
-            key: {"model": cfg["model"], "ready": bool(cfg.get("key"))}
-            for key, cfg in PROVIDERS.items()
-            if key in LOOP_PROVIDERS
+        "providers": providers,
+        "auth": auth,
+        "defaults": {
+            "auto": "default",
+            "flagship": "default",
+            "advanced": "advanced",
+            "fast": "fast",
         },
     }
 
@@ -84,7 +118,18 @@ async def health():
 async def sessions(request: Request, limit: int = 50):
     if not authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return {"sessions": list_sessions(limit)}
+    items = list_sessions(limit)
+    counts = session_message_counts([s["id"] for s in items])
+    for item in items:
+        item["messageCount"] = counts.get(item["id"], 0)
+    return {"sessions": items}
+
+
+@app.post("/sessions/purge-empty")
+async def sessions_purge_empty(request: Request):
+    if not authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return {"deleted": purge_empty_sessions()}
 
 
 @app.post("/sessions")
@@ -141,11 +186,29 @@ async def memory_post(request: Request):
     return upsert_memory(content, str((body or {}).get("kind") or "note"))
 
 
+@app.get("/codex/account")
+async def codex_account(request: Request):
+    if not authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return await codex_account_state()
+
+
+@app.post("/codex/login")
+async def codex_login(request: Request):
+    if not authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        return await start_chatgpt_login()
+    except ProviderError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+
+
 async def run_ndjson(envelope: dict, session_id: str, run_id: str):
     queue: asyncio.Queue = asyncio.Queue()
     DONE = object()
     text_parts: list[str] = []
     thinking_parts: list[str] = []
+    tool_parts: list[dict] = []
     t0 = time.monotonic()
 
     async def emit(event: dict):
@@ -154,6 +217,14 @@ async def run_ndjson(envelope: dict, session_id: str, run_id: str):
             text_parts.append(str(event.get("text") or ""))
         elif etype == "thinking":
             thinking_parts.append(str(event.get("text") or ""))
+        elif etype == "tool" and str(event.get("text") or "") == "done":
+            tool_parts.append(
+                {
+                    "name": str(event.get("name") or "tool"),
+                    "state": "done",
+                    "preview": str(event.get("preview") or "")[:240],
+                }
+            )
         await queue.put(json.dumps(event, ensure_ascii=False) + "\n")
 
     async def emit_safe(event: dict):
@@ -162,12 +233,32 @@ async def run_ndjson(envelope: dict, session_id: str, run_id: str):
         except Exception:
             pass
 
+    def _save_assistant(content: str) -> None:
+        add_message(
+            session_id,
+            "assistant",
+            content,
+            thinking="".join(thinking_parts),
+            tools=list(tool_parts),
+        )
+
     async def worker():
         status = "ok"
         error = ""
         try:
             async with RUN_SEMAPHORE:
-                await run_loop(MODEL_CLIENT, envelope, emit)
+                provider = str((envelope.get("model") or {}).get("provider") or "default")
+                if provider == "codex-harness":
+                    await asyncio.wait_for(
+                        run_codex(envelope, emit),
+                        timeout=MAX_SECONDS,
+                    )
+                else:
+                    await run_loop(MODEL_CLIENT, envelope, emit)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error = "cancelled"
+            raise
         except (TimeoutError, asyncio.TimeoutError):
             status = "timeout"
             error = PUBLIC_TIMEOUT_ERROR
@@ -188,9 +279,13 @@ async def run_ndjson(envelope: dict, session_id: str, run_id: str):
             await emit_safe({"type": "error", "text": PUBLIC_ENGINE_ERROR})
         finally:
             full = "".join(text_parts).strip()
-            thinking = "".join(thinking_parts)
             if full:
-                add_message(session_id, "assistant", full, thinking=thinking)
+                suffix = "\n\n（已停止）" if status == "cancelled" else ""
+                _save_assistant(full + suffix)
+            elif status == "cancelled":
+                _save_assistant("（已停止）")
+            elif error and status != "cancelled":
+                _save_assistant(f"（失败）{error}")
             finish_run(run_id, status, duration_ms=int((time.monotonic() - t0) * 1000), error=error)
             await queue.put(DONE)
 
@@ -202,7 +297,12 @@ async def run_ndjson(envelope: dict, session_id: str, run_id: str):
                 break
             yield item
     finally:
-        task.cancel()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 @app.post("/runs")
@@ -219,6 +319,7 @@ async def runs(request: Request):
     if not session_id or not get_session(session_id):
         session_id = create_session()["id"]
 
+    regenerate = bool(body.get("regenerate"))
     user_text = ""
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     if messages:
@@ -228,10 +329,21 @@ async def runs(request: Request):
                 break
     if not user_text:
         user_text = str(body.get("prompt") or "").strip()
-    if not user_text:
-        return JSONResponse({"error": "empty messages"}, status_code=400)
 
-    add_message(session_id, "user", user_text)
+    if regenerate:
+        pop_trailing_assistants(session_id)
+        if not user_text:
+            history = list_messages(session_id, limit=50)
+            for m in reversed(history):
+                if m.get("role") == "user" and str(m.get("content") or "").strip():
+                    user_text = str(m["content"]).strip()
+                    break
+        if not user_text:
+            return JSONResponse({"error": "nothing to regenerate"}, status_code=400)
+    else:
+        if not user_text:
+            return JSONResponse({"error": "empty messages"}, status_code=400)
+        add_message(session_id, "user", user_text)
 
     model_spec = body.get("model") if isinstance(body.get("model"), dict) else {}
     provider_key = str(model_spec.get("provider") or "") or "default"
@@ -253,7 +365,7 @@ async def runs(request: Request):
         "lang": str(body.get("lang") or "zh"),
         "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": user_text}],
-        "context": {},
+        "context": {"regenerate": regenerate},
     }
 
     return StreamingResponse(

@@ -6,7 +6,39 @@ export async function loadConfig() {
     apiBase: "http://127.0.0.1:8791",
     token: "moss-desktop-dev",
     mossHome: "~/.moss",
+    chassis: { ok: false, phase: "browser", detail: "非 Electron 环境" },
   };
+}
+
+async function readNdjson(res, onEvent, sessionId) {
+  const sid = res.headers.get("X-Moss-Session-Id") || sessionId;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        onEvent?.(JSON.parse(trimmed), sid);
+      } catch {
+        /* ignore partial */
+      }
+    }
+  }
+  if (buffer.trim()) {
+    try {
+      onEvent?.(JSON.parse(buffer.trim()), sid);
+    } catch {
+      /* ignore */
+    }
+  }
+  return sid;
 }
 
 export function createClient(config) {
@@ -34,48 +66,26 @@ export function createClient(config) {
       json("/sessions", { method: "POST", body: JSON.stringify({ title }) }),
     getSession: (id) => json(`/sessions/${id}`),
     deleteSession: (id) => json(`/sessions/${id}`, { method: "DELETE" }),
-    async chat({ sessionId, prompt, provider = "default", onEvent }) {
+    purgeEmpty: () => json("/sessions/purge-empty", { method: "POST", body: "{}" }),
+    codexAccount: () => json("/codex/account"),
+    codexLogin: () => json("/codex/login", { method: "POST", body: "{}" }),
+    async chat({ sessionId, prompt, provider = "default", regenerate = false, onEvent, signal }) {
       const res = await fetch(`${config.apiBase}/chat`, {
         method: "POST",
         headers,
+        signal,
         body: JSON.stringify({
           sessionId,
           lang: "zh",
+          regenerate: Boolean(regenerate),
           model: { provider },
-          messages: [{ role: "user", content: prompt }],
+          messages: prompt ? [{ role: "user", content: prompt }] : [],
         }),
       });
       if (!res.ok) {
         throw new Error(await res.text());
       }
-      const sid = res.headers.get("X-Moss-Session-Id") || sessionId;
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            onEvent?.(JSON.parse(trimmed), sid);
-          } catch {
-            /* ignore partial */
-          }
-        }
-      }
-      if (buffer.trim()) {
-        try {
-          onEvent?.(JSON.parse(buffer.trim()), sid);
-        } catch {
-          /* ignore */
-        }
-      }
-      return sid;
+      return readNdjson(res, onEvent, sessionId);
     },
   };
 }

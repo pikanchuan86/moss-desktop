@@ -49,16 +49,24 @@ RUN_LOG_PATH = Path(os.environ.get("MOSS_RUN_LOG", MOSS_HOME / "logs/runs.jsonl"
 EVENT_LOG_PATH = Path(os.environ.get("MOSS_EVENT_LOG", MOSS_HOME / "logs/events.jsonl")).expanduser()
 
 MAX_SECONDS = max(45, int(os.environ.get("MOSS_MAX_SECONDS", "150")))
-MAX_TOOL_ROUNDS = int(os.environ.get("MOSS_MAX_TOOL_ROUNDS", "6"))
-TOOL_TIMEOUT = int(os.environ.get("MOSS_TOOL_TIMEOUT", "40"))
+MAX_TOOL_ROUNDS = int(os.environ.get("MOSS_MAX_TOOL_ROUNDS", "16"))
+TOOL_TIMEOUT = int(os.environ.get("MOSS_TOOL_TIMEOUT", "120"))
 MAX_CONCURRENT_RUNS = int(os.environ.get("MOSS_MAX_RUNS", "4"))
 PROXY_URL = os.environ.get("MOSS_PROXY_URL", os.environ.get("CHASSIS_PROXY_URL", ""))
 
+# Codex App Server 实验底座。SDK 自带锁定版本的本机 runtime，不依赖全局 codex 命令。
+CODEX_WORKSPACE = Path(
+    os.environ.get("MOSS_CODEX_WORKSPACE", Path.home() / "Documents" / "Codex")
+).expanduser()
+CODEX_WORKSPACE.mkdir(parents=True, exist_ok=True)
+CODEX_MODEL = os.environ.get("MOSS_CODEX_MODEL", "gpt-5.6-sol").strip()
+
+# 三档:旗舰(default) / 高级 / 极速
 LOOP_PROVIDERS = {
     p.strip()
     for p in os.environ.get(
         "MOSS_LOOP_PROVIDERS",
-        "default,custom:deepseek-ark,kimi-coding",
+        "default,flagship,codex-harness,advanced,fast,kimi-coding",
     ).split(",")
     if p.strip()
 }
@@ -72,31 +80,68 @@ def _first_env(*names: str) -> str:
     return ""
 
 
+# style:
+#   openai / anthropic = 常规 API key
+#   openai-codex = ChatGPT Codex Responses(达利欧/本机 Codex 凭证)
 PROVIDERS = {
-    "default": {
-        "style": "openai",
-        "base": os.environ.get("MOSS_STEP_BASE", "https://api.stepfun.com/v1"),
-        "key": _first_env("STEP_KEY"),
-        "model": os.environ.get("MOSS_DEFAULT_MODEL", "step-3.5-flash"),
-        "max_tokens": 4096,
+    # 实验底座：官方 Codex App Server（会话/流式/中断/沙箱）
+    "codex-harness": {
+        "label": "Codex 实验底座",
+        "style": "codex-app-server",
+        "model": CODEX_MODEL,
+        "auth": "codex-managed",
     },
-    "custom:deepseek-ark": {
-        "style": "anthropic",
-        "base": os.environ.get("MOSS_ARK_BASE", "https://ark.cn-beijing.volces.com/api/coding"),
-        "key": _first_env("DEEPSEEK_KEY"),
-        "model": os.environ.get("MOSS_DEEPSEEK_MODEL", "deepseek-v4-pro"),
+    # 旗舰 / 自动
+    "default": {
+        "label": "旗舰 GPT-5.6",
+        "style": "openai-codex",
+        "base": "https://chatgpt.com/backend-api/codex",
+        "model": os.environ.get("MOSS_FLAGSHIP_MODEL", "gpt-5.6-sol"),
         "max_tokens": 8192,
+        "auth": "flagship-codex",
+    },
+    "flagship": {
+        "label": "旗舰 GPT-5.6",
+        "style": "openai-codex",
+        "base": "https://chatgpt.com/backend-api/codex",
+        "model": os.environ.get("MOSS_FLAGSHIP_MODEL", "gpt-5.6-sol"),
+        "max_tokens": 8192,
+        "auth": "flagship-codex",
+    },
+    # 高级
+    "advanced": {
+        "label": "高级 Grok 4.5",
+        "style": "openai",
+        "base": os.environ.get("MOSS_XAI_BASE", "https://api.x.ai/v1"),
+        "model": os.environ.get("MOSS_ADVANCED_MODEL", "grok-4.5"),
+        "max_tokens": 8192,
+        "auth": "advanced-xai",
+        "key": "",  # 运行时从 sexreba 注入
+    },
+    # 极速
+    "fast": {
+        "label": "极速 Kimi K3",
+        "style": "openai",
+        "base": os.environ.get("MOSS_KIMI_BASE", "https://api.kimi.com/coding/v1"),
+        "key": _first_env("KIMI_API_KEY", "KIMI_KEY"),
+        "model": os.environ.get("MOSS_FAST_MODEL", "k3"),
+        "max_tokens": 8192,
+        "auth": "env-kimi",
+        "extra": {"reasoning_effort": "max"},
     },
     "kimi-coding": {
-        "style": "anthropic",
-        "base": os.environ.get("MOSS_KIMI_BASE", "https://api.kimi.com/coding"),
+        "label": "极速 Kimi K3",
+        "style": "openai",
+        "base": os.environ.get("MOSS_KIMI_BASE", "https://api.kimi.com/coding/v1"),
         "key": _first_env("KIMI_API_KEY", "KIMI_KEY"),
-        "model": os.environ.get("MOSS_KIMI_MODEL", "kimi-for-coding"),
+        "model": os.environ.get("MOSS_FAST_MODEL", "k3"),
         "max_tokens": 8192,
+        "auth": "env-kimi",
+        "extra": {"reasoning_effort": "max"},
     },
 }
 
 TAVILY_KEY = _first_env("TAVILY_API_KEY")
 
 PUBLIC_TIMEOUT_ERROR = "这次处理超时了，请再试一次。"
-PUBLIC_ENGINE_ERROR = "引擎暂时不可用，请检查 API Key 后重试。"
+PUBLIC_ENGINE_ERROR = "引擎暂时不可用，请检查模型凭证后重试。"

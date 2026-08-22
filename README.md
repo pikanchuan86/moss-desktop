@@ -4,7 +4,7 @@ macOS 桌面版数字员工「莫丝」。架构对齐《数字员工底盘》�
 
 **数字员工 = 底盘(共用代码) + 资产包(人设/工具/知识/评估集) + 授权策略 + 选配任务面**
 
-本仓库是**实例三（桌面单用户）**：Electron 壳 + 本机 FastAPI 编排层 + 自写薄 agent loop + SQLite 状态层。
+本仓库是**实例三（桌面单用户）**：Electron 壳 + 本机 FastAPI 产品层 + SQLite 状态层 + 可插拔执行底座。当前保留自写薄 loop，并新增官方 **Codex App Server** 实验通道。
 
 ## 架构
 
@@ -20,7 +20,7 @@ evals/                 冒烟评估题
 
 ```
 消息进 → 会话 → 组装上下文(SOUL+记忆+历史) → 开 run
-→ 薄 loop(思考/工具/正文流) → 安检式写回 → NDJSON 流式送达
+→ HarnessAdapter(薄 loop / Codex App Server) → 安检式写回 → NDJSON 流式送达
 ```
 
 ## 环境要求
@@ -42,6 +42,9 @@ DEEPSEEK_KEY=...
 
 # 可选：联网搜索
 TAVILY_API_KEY=...
+
+# 可选：Codex 实验底座的沙箱工作目录
+MOSS_CODEX_WORKSPACE=~/Documents/Codex
 ```
 
 ## 开发运行
