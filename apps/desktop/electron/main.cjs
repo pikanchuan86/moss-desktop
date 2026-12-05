@@ -1,435 +1,285 @@
-const { app, BrowserWindow, shell, ipcMain } = require("electron");
-const path = require("path");
-const fs = require("fs");
-const { spawn, spawnSync } = require("child_process");
-const http = require("http");
-const crypto = require("crypto");
+const { app, BrowserWindow, shell, ipcMain, protocol, net } = require("electron");
+const path = require("node:path");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const { ensureInstallationToken } = require("./runtime-token.cjs");
+const { runCommand, abortError } = require("./runtime-process.cjs");
+const { BackendRuntime } = require("./runtime-backend.cjs");
+const {
+  uiLocation, isTrustedUrl, assertTrustedSender, isExternalHttpUrl, createProtocolHandler,
+} = require("./runtime-security.cjs");
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: "moss", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+]);
 
 const isDev = !app.isPackaged;
-let mainWindow = null;
-let chassisProc = null;
-let chassisPort = 8791;
-let chassisToken = "moss-desktop-dev";
-let chassisState = {
-  ok: false,
-  phase: "idle",
-  detail: "",
-  python: "",
-  logPath: "",
-};
-let isQuitting = false;
-
-function mossHome() {
-  return path.join(app.getPath("home"), ".moss");
+const home = process.env.MOSS_HOME ? path.resolve(process.env.MOSS_HOME) : path.join(app.getPath("home"), ".moss");
+// An explicitly isolated MOSS_HOME also isolates Chromium storage and the lock.
+if (process.env.MOSS_HOME) {
+  const userData = path.join(home, "electron");
+  fs.mkdirSync(userData, { recursive: true, mode: 0o700 });
+  app.setPath("userData", userData);
 }
 
+let mainWindow = null;
+let chassisToken = "";
+let runtime;
+let isQuitting = false;
+let mayQuit = false;
+let quitTask = null;
+const preparationProcesses = new Set();
+let chassisState = { ok: false, phase: "idle", detail: "", python: "", apiBase: "", instanceId: "", logPath: logPath() };
+
 function logPath() {
-  return path.join(mossHome(), "logs", "chassis.log");
+  return path.join(home, "logs", "chassis.log");
+}
+
+function safeText(value) {
+  const text = String(value);
+  return chassisToken ? text.split(chassisToken).join("[redacted]") : text;
 }
 
 function appendLog(line) {
   try {
-    const p = logPath();
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, `[${new Date().toISOString()}] ${line}\n`, "utf8");
-  } catch (_) {
-    /* ignore */
-  }
+    fs.mkdirSync(path.dirname(logPath()), { recursive: true });
+    fs.appendFileSync(logPath(), `[${new Date().toISOString()}] ${safeText(line)}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch (_) { /* logging must not prevent cleanup */ }
 }
 
-function setState(patch) {
-  chassisState = { ...chassisState, ...patch, logPath: logPath() };
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("moss:chassis-state", chassisState);
+function sendState(window, origin) {
+  if (window && !window.isDestroyed() && isTrustedUrl(window.webContents.getURL(), origin)) {
+    window.webContents.send("moss:chassis-state", chassisState);
   }
 }
 
 function ensureMossHome() {
-  const home = mossHome();
   fs.mkdirSync(path.join(home, "logs"), { recursive: true });
   fs.mkdirSync(path.join(home, "data"), { recursive: true });
-  const tokenPath = path.join(home, "token");
-  if (fs.existsSync(tokenPath)) {
-    chassisToken = fs.readFileSync(tokenPath, "utf8").trim() || chassisToken;
-  } else {
-    fs.writeFileSync(tokenPath, chassisToken, "utf8");
-  }
+  chassisToken = ensureInstallationToken(home);
   const envExample = path.join(home, ".env");
   if (!fs.existsSync(envExample)) {
-    fs.writeFileSync(
-      envExample,
-      [
-        "# 莫丝桌面 · 模型密钥(也可复用 ~/.hermes/.env)",
-        "# STEP_KEY=",
-        "# KIMI_API_KEY=",
-        "# DEEPSEEK_KEY=",
-        "# TAVILY_API_KEY=",
-        "",
-      ].join("\n"),
-      "utf8"
-    );
+    fs.writeFileSync(envExample, [
+      "# 莫丝桌面 · 模型密钥(也可复用 ~/.hermes/.env)",
+      "# STEP_KEY=", "# KIMI_API_KEY=", "# DEEPSEEK_KEY=", "# TAVILY_API_KEY=", "",
+    ].join("\n"), { encoding: "utf8", mode: 0o600, flag: "wx" });
   }
-  return home;
 }
 
 function repoRoot() {
-  if (isDev) {
-    return path.resolve(__dirname, "../../..");
-  }
-  return process.resourcesPath;
+  return isDev ? path.resolve(__dirname, "../../..") : process.resourcesPath;
 }
 
 function chassisDir() {
-  if (isDev) {
-    return path.join(repoRoot(), "services/chassis");
-  }
-  return path.join(process.resourcesPath, "chassis");
+  return path.join(repoRoot(), isDev ? "services/chassis" : "chassis");
 }
 
 function soulPath() {
-  if (isDev) {
-    return path.join(repoRoot(), "assets/moss/SOUL.md");
-  }
-  return path.join(process.resourcesPath, "assets/moss/SOUL.md");
+  return path.join(repoRoot(), "assets/moss/SOUL.md");
 }
 
 function runtimeVenvPython() {
-  return path.join(mossHome(), "venv", "bin", "python");
+  return path.join(home, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 }
 
-function findBasePython() {
-  const home = app.getPath("home");
+function runPreparation(command, args, options) {
+  return runCommand(command, args, {
+    ...options,
+    onSpawn: (owned) => {
+      preparationProcesses.add(owned);
+      owned.completion.then(() => preparationProcesses.delete(owned));
+    },
+  });
+}
+
+async function stopPreparationProcesses() {
+  await Promise.all([...preparationProcesses].map((owned) => owned.stop()));
+}
+
+async function findBasePython(signal) {
+  const userHome = app.getPath("home");
   const candidates = [
     process.env.MOSS_PYTHON,
     path.join(repoRoot(), ".venv/bin/python"),
-    path.join(home, "数字员工/.venv/bin/python"),
-    path.join(home, ".local/bin/python3.12"),
-    path.join(home, ".local/bin/python3.11"),
-    path.join(home, ".local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12"),
-    path.join(home, ".local/share/uv/python/cpython-3.11.15-macos-aarch64-none/bin/python3.11"),
-    path.join(home, ".jianlian/chassis-venv/bin/python"),
-    "/opt/homebrew/bin/python3.12",
-    "/opt/homebrew/bin/python3.11",
-    "/usr/local/bin/python3.12",
-    "/usr/local/bin/python3.11",
-    "python3.12",
-    "python3.11",
-    "python3",
+    path.join(userHome, "数字员工/.venv/bin/python"),
+    path.join(userHome, ".local/bin/python3.12"),
+    path.join(userHome, ".local/bin/python3.11"),
+    path.join(userHome, ".local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12"),
+    path.join(userHome, ".local/share/uv/python/cpython-3.11.15-macos-aarch64-none/bin/python3.11"),
+    path.join(userHome, ".jianlian/chassis-venv/bin/python"),
+    "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3.11",
+    "/usr/local/bin/python3.12", "/usr/local/bin/python3.11",
+    "python3.12", "python3.11", "python3",
   ].filter(Boolean);
-
-  for (const bin of candidates) {
+  for (const bin of new Set(candidates)) {
+    if (signal.aborted) throw abortError(signal);
+    if (path.isAbsolute(bin) && !fs.existsSync(bin)) continue;
     try {
-      const result = spawnSync(
-        bin,
-        ["-c", "import sys; assert sys.version_info>=(3,10); print(sys.executable)"],
-        { encoding: "utf8" }
-      );
-      if (result.status === 0) {
-        const exe = (result.stdout || "").trim() || bin;
-        return exe;
-      }
-    } catch (_) {
-      /* continue */
+      const result = await runPreparation(bin, ["-c", "import sys; assert sys.version_info>=(3,10); print(sys.executable)"], {
+        signal, timeoutMs: 5000,
+      });
+      if (result.code === 0) return result.stdout.trim() || bin;
+    } catch (error) {
+      if (signal.aborted || error.code === "MOSS_CHILD_STILL_RUNNING") throw error;
     }
   }
-  return null;
+  throw new Error("本机未找到 Python 3.10+。请安装 python3.11 后重开莫丝。");
 }
 
-function hashFile(filePath) {
-  const data = fs.readFileSync(filePath);
-  return crypto.createHash("sha256").update(data).digest("hex").slice(0, 16);
-}
-
-function ensureRuntimeVenv() {
+async function ensureRuntimeVenv(signal, setState) {
+  await stopPreparationProcesses();
+  if (signal.aborted) throw abortError(signal);
+  ensureMossHome();
   const reqs = path.join(chassisDir(), "requirements.txt");
-  if (!fs.existsSync(reqs)) {
-    throw new Error(`找不到依赖清单: ${reqs}`);
-  }
+  if (!fs.existsSync(reqs)) throw new Error(`找不到依赖清单: ${reqs}`);
   const venvPy = runtimeVenvPython();
-  const marker = path.join(mossHome(), "venv", ".reqs-hash");
-  const want = hashFile(reqs);
-  const fastapiOk =
-    fs.existsSync(venvPy) &&
-    spawnSync(venvPy, ["-c", "import fastapi,uvicorn,httpx"], { encoding: "utf8" }).status === 0;
-  const sameReqs = fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() === want;
-
-  if (fastapiOk && sameReqs) {
-    return venvPy;
+  const marker = path.join(home, "venv", ".reqs-hash");
+  const want = crypto.createHash("sha256").update(fs.readFileSync(reqs)).digest("hex").slice(0, 16);
+  let importsOk = false;
+  if (fs.existsSync(venvPy)) {
+    try {
+      importsOk = (await runPreparation(venvPy, ["-c", "import fastapi,uvicorn,httpx"], { signal, timeoutMs: 10000 })).code === 0;
+    } catch (error) {
+      if (signal.aborted || error.code === "MOSS_CHILD_STILL_RUNNING") throw error;
+    }
   }
+  if (importsOk && fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() === want) return venvPy;
 
   setState({ phase: "bootstrap", detail: "正在准备本机 Python 运行环境…", ok: false });
   appendLog("bootstrap runtime venv");
-
-  const base = findBasePython();
-  if (!base) {
-    throw new Error("本机未找到 Python 3.10+。请安装 python3.11 后重开莫丝。");
-  }
-  appendLog(`base python: ${base}`);
-
-  const venvDir = path.join(mossHome(), "venv");
+  const base = await findBasePython(signal);
   if (!fs.existsSync(venvPy)) {
-    setState({ phase: "bootstrap", detail: "创建 ~/.moss/venv …" });
-    const created = spawnSync(base, ["-m", "venv", venvDir], { encoding: "utf8" });
-    if (created.status !== 0) {
-      throw new Error(`创建 venv 失败: ${(created.stderr || created.stdout || "").slice(0, 400)}`);
-    }
+    setState({ phase: "bootstrap", detail: "正在创建本机 Python 虚拟环境…" });
+    const created = await runPreparation(base, ["-m", "venv", path.join(home, "venv")], { signal, timeoutMs: 60000, onOutput: appendLog });
+    if (created.code !== 0) throw new Error(`创建 venv 失败，详见 ${logPath()}`);
   }
 
   setState({ phase: "bootstrap", detail: "安装底盘依赖（首次可能需一两分钟）…" });
-  const pip = spawnSync(
-    venvPy,
-    ["-m", "pip", "install", "-U", "pip", "-r", reqs],
-    {
-      encoding: "utf8",
-      env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1" },
-      timeout: 300000,
-    }
-  );
-  appendLog(`pip status=${pip.status}`);
-  if (pip.stdout) appendLog(pip.stdout.slice(-2000));
-  if (pip.stderr) appendLog(pip.stderr.slice(-2000));
-  if (pip.status !== 0) {
-    throw new Error(`安装依赖失败，详见 ${logPath()}`);
-  }
+  const pip = await runPreparation(venvPy, ["-m", "pip", "install", "-U", "pip", "-r", reqs], {
+    signal, timeoutMs: 300000,
+    env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1" },
+    onOutput: appendLog,
+  });
+  appendLog(`pip status=${pip.code}`);
+  if (pip.code !== 0) throw new Error(`安装依赖失败，详见 ${logPath()}`);
   fs.writeFileSync(marker, want, "utf8");
   return venvPy;
 }
 
-function waitHealth(port, token, tries = 80) {
-  return new Promise((resolve, reject) => {
-    let left = tries;
-    const tick = () => {
-      const req = http.get(
-        {
-          host: "127.0.0.1",
-          port,
-          path: "/health",
-          headers: { Authorization: `Bearer ${token}` },
-          timeout: 1000,
-        },
-        (res) => {
-          res.resume();
-          if (res.statusCode === 200) resolve();
-          else retry();
-        }
-      );
-      req.on("error", retry);
-      req.on("timeout", () => {
-        req.destroy();
-        retry();
-      });
-    };
-    const retry = () => {
-      left -= 1;
-      if (left <= 0) reject(new Error("底盘健康检查超时"));
-      else setTimeout(tick, 250);
-    };
-    tick();
-  });
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function stopChassis() {
-  if (chassisProc) {
-    try {
-      chassisProc.kill("SIGTERM");
-    } catch (_) {
-      /* ignore */
-    }
-    chassisProc = null;
-  }
-}
-
-/** 清掉占用端口的残留底盘,避免「健康检查命中旧进程、新进程绑口失败」的假在线。 */
-function freeChassisPort(port) {
-  try {
-    const listed = spawnSync("lsof", ["-tiTCP:" + port, "-sTCP:LISTEN"], {
-      encoding: "utf8",
-    });
-    const pids = String(listed.stdout || "")
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((s) => Number(s))
-      .filter((n) => Number.isFinite(n) && n > 0 && n !== process.pid);
-    for (const pid of pids) {
-      try {
-        appendLog(`free port ${port}: SIGTERM pid=${pid}`);
-        process.kill(pid, "SIGTERM");
-      } catch (_) {
-        /* ignore */
-      }
-    }
-  } catch (err) {
-    appendLog(`freeChassisPort error: ${err && err.message ? err.message : err}`);
-  }
-}
-
-function chassisStillAlive() {
-  return Boolean(chassisProc && chassisProc.exitCode == null && !chassisProc.killed);
-}
-
-async function startChassis() {
-  ensureMossHome();
-  chassisState.logPath = logPath();
-  setState({ phase: "starting", detail: "正在启动底盘…", ok: false });
-
-  stopChassis();
-  freeChassisPort(chassisPort);
-  await sleep(350);
-
-  let python;
-  try {
-    python = ensureRuntimeVenv();
-  } catch (err) {
-    setState({ phase: "error", detail: String(err.message || err), ok: false });
-    throw err;
-  }
-
-  const cwd = chassisDir();
-  const env = {
-    ...process.env,
-    MOSS_HOME: mossHome(),
-    MOSS_PORT: String(chassisPort),
-    MOSS_TOKEN: chassisToken,
-    MOSS_SOUL: soulPath(),
-    PYTHONUNBUFFERED: "1",
-    PATH: `${path.dirname(python)}:${process.env.PATH || ""}`,
-  };
-
-  appendLog(`spawn ${python} app.py cwd=${cwd} port=${chassisPort}`);
-  setState({ phase: "starting", detail: "底盘进程启动中…", python, ok: false });
-
-  let exitedEarly = null;
-  chassisProc = spawn(python, ["app.py"], {
-    cwd,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  chassisProc.stdout.on("data", (buf) => {
-    const text = buf.toString().trim();
-    appendLog(`[out] ${text}`);
-  });
-  chassisProc.stderr.on("data", (buf) => {
-    const text = buf.toString().trim();
-    appendLog(`[err] ${text}`);
-  });
-  chassisProc.on("exit", (code, signal) => {
-    appendLog(`chassis exited code=${code} signal=${signal}`);
-    exitedEarly = { code, signal };
-    chassisProc = null;
-    if (!isQuitting) {
-      setState({
-        phase: "error",
-        detail: `底盘进程退出 (code=${code})，见日志 ${logPath()}`,
-        ok: false,
-      });
-    }
-  });
-
-  try {
-    await waitHealth(chassisPort, chassisToken);
-    if (!chassisStillAlive()) {
-      const why = exitedEarly
-        ? `code=${exitedEarly.code} signal=${exitedEarly.signal}`
-        : "unknown";
-      throw new Error(`底盘启动后立即退出 (${why})，常见原因是端口被占用`);
-    }
-    setState({ phase: "ready", detail: "底盘在线", python, ok: true });
-    appendLog("chassis ready");
-  } catch (err) {
-    stopChassis();
-    setState({
-      phase: "error",
-      detail: `${err.message || err}；日志 ${logPath()}`,
-      ok: false,
-      python,
-    });
-    throw err;
-  }
-}
-
-function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1180,
-    height: 760,
-    minWidth: 880,
-    minHeight: 560,
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 16 },
-    backgroundColor: "#ffffff",
+function createWindow(ui) {
+  const window = new BrowserWindow({
+    width: 1180, height: 760, minWidth: 880, minHeight: 560,
+    titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 }, backgroundColor: "#ffffff",
+    show: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
+      contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, webviewTag: false,
+    },
+  });
+  mainWindow = window;
+  const openExternal = (url) => {
+    if (isExternalHttpUrl(url)) shell.openExternal(url).catch((error) => appendLog(`open link failed: ${error.message}`));
+  };
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isTrustedUrl(url, ui.origin)) openExternal(url);
+    return { action: "deny" };
+  });
+  window.webContents.on("will-navigate", (event, url) => {
+    if (!isTrustedUrl(url, ui.origin)) {
+      event.preventDefault();
+      openExternal(url);
+    }
+  });
+  window.webContents.on("will-frame-navigate", (event) => {
+    if (!event.isMainFrame && !isTrustedUrl(event.url, ui.origin)) event.preventDefault();
+  });
+  window.webContents.on("will-redirect", (event, url) => {
+    if (!isTrustedUrl(url, ui.origin)) event.preventDefault();
+  });
+  window.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  window.webContents.on("did-finish-load", () => sendState(window, ui.origin));
+  window.on("closed", () => { if (mainWindow === window) mainWindow = null; });
+  window.loadURL(ui.url).catch((error) => appendLog(`UI load failed: ${error.message}`));
+  return window;
+}
+
+function runApp() {
+  const ui = uiLocation(isDev, process.env.MOSS_UI_URL);
+  const allowedOrigins = [...new Set(isDev ? ["moss://app", ui.origin] : ["moss://app"])].join(",");
+  runtime = new BackendRuntime({
+    home, cwd: chassisDir(), soulPath: soulPath(), allowedOrigins,
+    preparePython: ensureRuntimeVenv,
+    getToken: () => chassisToken,
+    log: appendLog,
+    onState: (state) => {
+      chassisState = { ...state, detail: safeText(state.detail), logPath: logPath() };
+      sendState(mainWindow, ui.origin);
     },
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: "deny" };
-  });
+  const trusted = (handler) => async (event, ...args) => {
+    assertTrustedSender(event, mainWindow, ui.origin);
+    return handler(...args);
+  };
+  ipcMain.handle("moss:config", trusted(() => ({
+    port: chassisState.apiBase ? Number(new URL(chassisState.apiBase).port) : null,
+    token: chassisToken,
+    apiBase: chassisState.apiBase,
+    instanceId: chassisState.instanceId,
+    appVersion: app.getVersion(),
+    mossHome: home,
+    chassis: chassisState,
+  })));
+  ipcMain.handle("moss:chassis-state", trusted(() => chassisState));
+  ipcMain.handle("moss:restart-chassis", trusted(async () => {
+    try {
+      await runtime.restart();
+      return { ok: true, chassis: chassisState };
+    } catch (error) {
+      return { ok: false, error: safeText(error.message || error), chassis: chassisState };
+    }
+  }));
 
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    const current = mainWindow.webContents.getURL();
-    if (url !== current && !url.startsWith("file:")) {
-      event.preventDefault();
-      shell.openExternal(url);
+  app.on("second-instance", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (app.isReady() && !isQuitting) createWindow(ui);
+    } else {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-
-  mainWindow.webContents.on("did-finish-load", () => {
-    mainWindow.webContents.send("moss:chassis-state", chassisState);
+  app.whenReady().then(() => {
+    protocol.handle("moss", createProtocolHandler(path.join(__dirname, "../dist"), net.fetch.bind(net)));
+    createWindow(ui);
+    // A visible window exists before probing Python or preparing its environment.
+    void runtime.start().catch((error) => appendLog(`start failed: ${error.message || error}`));
+    app.on("activate", () => {
+      if (!isQuitting && BrowserWindow.getAllWindows().length === 0) createWindow(ui);
+    });
+  }).catch((error) => {
+    appendLog(`application startup failed: ${error.message || error}`);
+    app.quit();
   });
-
-  if (isDev) {
-    mainWindow.loadURL("http://127.0.0.1:5173");
-  } else {
-    mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
-  }
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+  app.on("before-quit", (event) => {
+    if (mayQuit) return;
+    event.preventDefault();
+    if (quitTask) return;
+    isQuitting = true;
+    quitTask = runtime.stop().then(stopPreparationProcesses).then(() => {
+      mayQuit = true;
+      app.quit();
+    }).catch((error) => {
+      // Keep the owner alive if the OS did not acknowledge exit; do not orphan it.
+      appendLog(`shutdown failed: ${error.message || error}`);
+      chassisState = { ...chassisState, ok: false, phase: "error", detail: safeText(error.message), apiBase: "" };
+      sendState(mainWindow, ui.origin);
+      quitTask = null;
+    });
+  });
 }
 
-app.whenReady().then(async () => {
-  try {
-    await startChassis();
-  } catch (err) {
-    appendLog(`start failed: ${err && err.stack ? err.stack : err}`);
-    console.error(err);
-  }
-  createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
-});
-
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
-});
-
-app.on("before-quit", () => {
-  isQuitting = true;
-  stopChassis();
-});
-
-ipcMain.handle("moss:config", async () => ({
-  port: chassisPort,
-  token: chassisToken,
-  apiBase: `http://127.0.0.1:${chassisPort}`,
-  mossHome: mossHome(),
-  chassis: chassisState,
-}));
-
-ipcMain.handle("moss:chassis-state", async () => chassisState);
-
-ipcMain.handle("moss:restart-chassis", async () => {
-  try {
-    await startChassis();
-    return { ok: true, chassis: chassisState };
-  } catch (err) {
-    return { ok: false, error: String(err.message || err), chassis: chassisState };
-  }
-});
+if (app.requestSingleInstanceLock()) runApp();
+else app.quit();

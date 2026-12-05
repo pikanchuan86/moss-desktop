@@ -8,6 +8,7 @@ import re
 import httpx
 
 from desktop_control import CONTROL_TOOLS, ControlError, control_dispatch
+from run_control import ApprovalDenied
 from settings import PROXY_URL, TAVILY_KEY
 from store import list_memory, upsert_memory
 
@@ -133,7 +134,7 @@ async def memory_list(limit: int = 20) -> str:
 async def _wrap_control(coro):
     try:
         return await coro
-    except ControlError as exc:
+    except (ControlError, ApprovalDenied) as exc:
         raise ToolError(str(exc)) from exc
 
 

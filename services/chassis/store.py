@@ -302,6 +302,16 @@ def create_run(session_id: str, provider: str, model: str) -> str:
     return run_id
 
 
+def get_run(run_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        conn = connect()
+        try:
+            row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
 def finish_run(run_id: str, status: str, duration_ms: int | None = None, error: str = "") -> None:
     with _LOCK:
         conn = connect()

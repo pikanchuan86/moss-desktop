@@ -1,7 +1,10 @@
 """莫丝底盘配置:环境变量 + ~/.moss/.env(可回退读 ~/.hermes/.env)。"""
 
 import os
+import secrets
 from pathlib import Path
+
+from local_auth import installation_token
 
 MOSS_HOME = Path(os.environ.get("MOSS_HOME", Path.home() / ".moss")).expanduser()
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")).expanduser()
@@ -25,18 +28,17 @@ MOSS_HOME.mkdir(parents=True, exist_ok=True)
 _load_env_file(MOSS_HOME / ".env")
 _load_env_file(HERMES_HOME / ".env")
 
-PORT = int(os.environ.get("MOSS_PORT", os.environ.get("CHASSIS_PORT", "8791")))
-TOKEN = os.environ.get("MOSS_TOKEN", os.environ.get("HERMES_WRAPPER_TOKEN", "")).strip()
-if not TOKEN:
-    for candidate in (MOSS_HOME / "token", HERMES_HOME / "wrapper.token"):
-        if candidate.is_file():
-            TOKEN = candidate.read_text(encoding="utf-8").strip()
-            break
-if not TOKEN:
-    TOKEN = "moss-desktop-dev"
-    token_path = MOSS_HOME / "token"
-    if not token_path.is_file():
-        token_path.write_text(TOKEN, encoding="utf-8")
+PORT = int(os.environ.get("MOSS_PORT", "0"))
+TOKEN = os.environ.get("MOSS_TOKEN", "").strip()
+if not TOKEN or TOKEN == "moss-desktop-dev":
+    TOKEN = installation_token(MOSS_HOME)
+INSTANCE_ID = os.environ.get("MOSS_INSTANCE_ID") or secrets.token_hex(16)
+ALLOWED_ORIGINS = tuple(
+    value.strip() for value in os.environ.get("MOSS_ALLOWED_ORIGINS", "moss://app").split(",")
+    if value.strip()
+)
+if any(origin in {"*", "null", "file://"} for origin in ALLOWED_ORIGINS):
+    raise RuntimeError("MOSS_ALLOWED_ORIGINS 必须为明确的应用来源")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SOUL = REPO_ROOT / "assets" / "moss" / "SOUL.md"

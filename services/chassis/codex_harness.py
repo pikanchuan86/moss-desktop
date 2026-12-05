@@ -261,9 +261,12 @@ async def run_codex(envelope: dict, emit) -> None:
     async with _session_lock(session_id):
         thread, created = await _thread_for(client, session_id, reset=reset)
         prompt = _history_context(session_id, user_text) if created else user_text
-        turn = await thread.turn(prompt)
-        text_seen = False
-        try:
+        start_turn = asyncio.create_task(thread.turn(prompt))
+        turn = None
+        pump = None
+
+        async def consume():
+            text_seen = False
             async for event in turn.stream():
                 method = event.method
                 payload = event.payload
@@ -302,9 +305,30 @@ async def run_codex(envelope: dict, emit) -> None:
                     "meta": {"requestId": request_id, "threadId": thread.id, "turnId": turn.id},
                 }
             )
+        try:
+            # 消费流独立于调用方；取消时保持订阅，等 turn/completed 再确认回收。
+            turn = await asyncio.shield(start_turn)
+            pump = asyncio.create_task(consume())
+            await asyncio.shield(pump)
         except asyncio.CancelledError:
-            with suppress(Exception):
-                await asyncio.shield(turn.interrupt())
+            try:
+                if turn is None:
+                    turn = await asyncio.wait_for(asyncio.shield(start_turn), 5)
+                if pump is None:
+                    pump = asyncio.create_task(consume())
+                await asyncio.wait_for(turn.interrupt(), 5)
+                await asyncio.wait_for(asyncio.shield(pump), 5)
+            except ProviderError:
+                # 中断结束的 turn 没有文本仍属于正常回收。
+                pass
+            except Exception:
+                # 底座不确认时关闭其 runtime，不能只凭中断请求已发送就报已停止。
+                await close_codex()
+            finally:
+                for task in (start_turn, pump):
+                    if task and not task.done():
+                        task.cancel()
+                await asyncio.gather(*(task for task in (start_turn, pump) if task), return_exceptions=True)
             raise
 
 

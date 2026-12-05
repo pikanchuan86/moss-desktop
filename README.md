@@ -67,7 +67,8 @@ npm run dev
 source .venv/bin/activate
 cd services/chassis
 python app.py
-# http://127.0.0.1:8791/health
+# stdout 的 MOSS_READY 显示实际空闲端口；所有 API（包括 /health）需 Bearer token
+# token 位于 ~/.moss/token；桌面通过受限 IPC 自动取得连接信息
 ```
 
 ## 打包成 Mac App
@@ -79,6 +80,30 @@ npm run dist:mac
 ```
 
 首次打开若被 Gatekeeper 拦截：系统设置 → 隐私与安全性 → 仍要打开。
+
+## 0.1.1 本机可靠性修复
+
+- 后端自动使用空闲端口，启动握手核对实例 ID；桌面仅停止自己启动的进程，不再清理端口占用者。
+- 首次启动生成安装级随机令牌；旧开发令牌会自动迁移，文件权限为 `0600`。所有 API 校验 Bearer 令牌和浏览器来源。
+- 停止操作等待执行任务和命令进程组回收；无法确认停止时明确显示“停止未确认”，可以重试。
+- 排队消息固定绑定会话、模型和请求 ID；切换会话不会改变任务归属，也不会自动清理旧会话。
+- 原薄 loop 的文件工具要求在当前任务完整读取目标后才能覆盖，且写入前检查内容是否被其他程序改动。修改重要配置展示差异并请求“允许一次／拒绝”；本机命令同样逐次确认。
+
+Codex 实验通道仍使用原有 SDK 的 `workspace_write` 沙箱及 `auto_review` 策略；其原生 shell/文件工具尚未接入上述 MOSS 确认卡，不能视为具有同样的覆盖保护。默认模型及既有会话、记忆存储位置保持原样。
+
+本次本地交付包：`apps/desktop/release/0.1.1/莫丝-0.1.1-arm64.dmg`（Apple Silicon，未签名、未公证）。详细验证记录见 [0.1.1 交付说明](docs/0.1.1-交付说明.md)。
+
+回归测试：
+
+```bash
+npm --prefix apps/desktop test
+```
+
+```bash
+.venv/bin/python -B tests/run-chassis-tests.py
+```
+
+`tests/packaged-smoke.cjs` 使用临时 `MOSS_HOME` 驱动真实打包窗口，验证连接、历史读取、默认模型和退出回收，不发送模型请求。`services/chassis/tests/preview_fixture.py` 提供只用临时数据的离线交互验收入口，不会打进正式安装包。
 
 ## 与建联/马凯特的关系
 

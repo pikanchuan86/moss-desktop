@@ -452,6 +452,23 @@ select {
   gap: 10px;
 }
 
+.approval {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--border-heavy);
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+.approval pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
 .md .md-p {
   margin: 0 0 0.7em;
 }

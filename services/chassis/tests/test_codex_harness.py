@@ -29,13 +29,16 @@ class FakeTurn:
         self.id = "turn-1"
         self.events = events or []
         self.wait_forever = wait_forever
-        self.interrupt = AsyncMock()
+        self.stopped = asyncio.Event()
+        self.interrupt = AsyncMock(side_effect=self.stopped.set)
 
     async def stream(self):
         for event in self.events:
             yield event
         if self.wait_forever:
-            await asyncio.Event().wait()
+            await self.stopped.wait()
+            yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+                turn=SimpleNamespace(status=SimpleNamespace(value="interrupted"), error=None)))
 
 
 class FakeThread:
@@ -86,6 +89,56 @@ class CodexHarnessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(events[-1]["meta"]["threadId"], "thread-1")
+
+    async def test_cancel_during_turn_start_still_interrupts_created_turn(self):
+        turn = FakeTurn(wait_forever=True)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowThread(FakeThread):
+            async def turn(self, _prompt):
+                started.set()
+                await release.wait()
+                return self._turn
+
+        async def emit(_event):
+            return None
+
+        with (
+            patch.object(codex_harness, "_codex", AsyncMock(return_value=object())),
+            patch.object(codex_harness, "_thread_for", AsyncMock(return_value=(SlowThread(turn), False))),
+        ):
+            task = asyncio.create_task(codex_harness.run_codex(envelope("start-cancel"), emit))
+            await started.wait()
+            task.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        turn.interrupt.assert_awaited_once()
+
+    async def test_cancel_waits_for_terminal_event_after_interrupt_ack(self):
+        release = asyncio.Event()
+        interrupted = asyncio.Event()
+        class SlowStopTurn(FakeTurn):
+            async def stream(self):
+                await release.wait()
+                yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+                    turn=SimpleNamespace(status=SimpleNamespace(value="interrupted"), error=None)))
+        turn = SlowStopTurn()
+        turn.interrupt = AsyncMock(side_effect=interrupted.set)
+        with (
+            patch.object(codex_harness, "_codex", AsyncMock(return_value=object())),
+            patch.object(codex_harness, "_thread_for", AsyncMock(return_value=(FakeThread(turn), False))),
+        ):
+            task = asyncio.create_task(codex_harness.run_codex(envelope("slow-stop"), AsyncMock()))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            task.cancel()
+            await interrupted.wait()
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
     async def test_cancellation_interrupts_active_turn(self):
         turn = FakeTurn(wait_forever=True)
