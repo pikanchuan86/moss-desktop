@@ -9,8 +9,21 @@ const PROVIDERS = [
   { id: "advanced", label: "高级 Grok 4.5" },
   { id: "fast", label: "极速 Kimi K3" },
 ];
-
 const PROVIDER_KEY = "moss.provider";
+
+function ToolRail({ tools, live = false }) {
+  if (!tools?.length) return null;
+  return (
+    <div className="tool-rail">
+      {tools.map((t, i) => (
+        <span key={`${t.name}-${t.state || "done"}-${i}`} className={`tool-chip ${live ? t.state : "done"}`} title={t.preview || t.name}>
+          {live && t.state === "running" ? "using computer · " : ""}{t.name}
+          {t.preview ? <em className="tool-preview">{t.preview.length > 42 ? `${t.preview.slice(0, 42)}…` : t.preview}</em> : null}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 export default function App() {
   const [config, setConfig] = useState(null);
@@ -39,10 +52,7 @@ export default function App() {
 
   const [queue] = useState(() => createSessionQueue({
     getClient: () => clientRef.current,
-    onSessionCreated: (session) => {
-      ++listRequestRef.current;
-      setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
-    },
+    onSessionCreated: (s) => { ++listRequestRef.current; setSessions((prev) => [s, ...prev.filter((x) => x.id !== s.id)]); },
     onSettled: loadSessionList,
   }));
   const queueState = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
@@ -80,38 +90,14 @@ export default function App() {
     return () => { alive = false; unsubscribe?.(); };
   }, []);
 
-  useEffect(() => {
-    localStorage.setItem(PROVIDER_KEY, provider);
-  }, [provider]);
+  useEffect(() => { localStorage.setItem(PROVIDER_KEY, provider); }, [provider]);
 
   useEffect(() => {
     if (!client || provider !== "codex-harness") return;
     let alive = true;
-    client.codexAccount()
-      .then((data) => alive && setCodexAccount(data))
-      .catch(() => alive && setCodexAccount({ ready: false }));
+    client.codexAccount().then((d) => alive && setCodexAccount(d)).catch(() => alive && setCodexAccount({ ready: false }));
     return () => { alive = false; };
   }, [client, provider]);
-
-  async function loginCodex() {
-    if (!client || codexLoginBusy) return;
-    setCodexLoginBusy(true);
-    setConnectionError("");
-    try {
-      const started = await client.codexLogin();
-      if (started.authUrl) window.open(started.authUrl, "_blank", "noopener,noreferrer");
-      for (let i = 0; i < 60; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        const state = await client.codexAccount();
-        setCodexAccount(state);
-        if (state.ready) break;
-      }
-    } catch (e) {
-      setConnectionError(`Codex 登录失败：${e.message || e}`);
-    } finally {
-      setCodexLoginBusy(false);
-    }
-  }
 
   useEffect(() => {
     setHealth(null);
@@ -135,10 +121,7 @@ export default function App() {
       }
     };
     void boot();
-    return () => {
-      alive = false;
-      if (timer) clearTimeout(timer);
-    };
+    return () => { alive = false; clearTimeout(timer); };
   }, [client, loadSessionList]);
 
   useEffect(() => {
@@ -154,11 +137,6 @@ export default function App() {
         void queue.stopSession(state.activeSessionId);
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [queue]);
-
-  useEffect(() => {
     const onClick = (e) => {
       const btn = e.target.closest?.(".md-copy");
       if (!btn) return;
@@ -170,28 +148,29 @@ export default function App() {
         setTimeout(() => { btn.textContent = prev || "复制"; }, 1200);
       });
     };
+    window.addEventListener("keydown", onKey);
     document.addEventListener("click", onClick);
-    return () => document.removeEventListener("click", onClick);
-  }, []);
+    return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("click", onClick); };
+  }, [queue]);
 
-  function openSession(id) {
-    setInput("");
-    stickRef.current = true;
-    void queue.openSession(id);
-  }
-
-  function newChat() {
-    queue.createDraft();
-    setInput("");
-    stickRef.current = true;
-  }
-
-  async function removeSession(id) {
+  async function loginCodex() {
+    if (!client || codexLoginBusy) return;
+    setCodexLoginBusy(true);
+    setConnectionError("");
     try {
-      const removedId = await queue.deleteSession(id);
-      ++listRequestRef.current;
-      setSessions((prev) => prev.filter((s) => s.id !== removedId));
-    } catch { /* the owning session keeps the deletion error */ }
+      const started = await client.codexLogin();
+      if (started.authUrl) window.open(started.authUrl, "_blank", "noopener,noreferrer");
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const state = await client.codexAccount();
+        setCodexAccount(state);
+        if (state.ready) break;
+      }
+    } catch (e) {
+      setConnectionError(`Codex 登录失败：${e.message || e}`);
+    } finally {
+      setCodexLoginBusy(false);
+    }
   }
 
   async function restartChassis() {
@@ -211,8 +190,16 @@ export default function App() {
     }
   }
 
-  function stop() {
-    void queue.stopSession(queue.getSnapshot().activeSessionId);
+  const stop = () => void queue.stopSession(queue.getSnapshot().activeSessionId);
+  const openSession = (id) => { setInput(""); stickRef.current = true; void queue.openSession(id); };
+  const newChat = () => { queue.createDraft(); setInput(""); stickRef.current = true; };
+
+  async function removeSession(id) {
+    try {
+      const removedId = await queue.deleteSession(id);
+      ++listRequestRef.current;
+      setSessions((prev) => prev.filter((s) => s.id !== removedId));
+    } catch { /* owning session keeps deletion error */ }
   }
 
   function send({ regenerate = false } = {}) {
@@ -228,25 +215,15 @@ export default function App() {
     }
   }
 
-  function copyText(text) {
-    if (text) navigator.clipboard?.writeText(text);
-  }
-
   function regenerateLast() {
     if (queueState.busy || queueState.pending.length) return;
-    const last = [...messages].reverse().find((m) => m.role === "assistant");
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    if (last && lastUser) send({ regenerate: true });
+    if (messages.some((m) => m.role === "assistant") && messages.some((m) => m.role === "user")) send({ regenerate: true });
   }
 
   const online = Boolean(client && health?.ok);
-  const phaseLabel = chassis.phase === "bootstrap"
-    ? "正在安装运行环境…"
-    : chassis.phase === "starting"
-      ? "底盘启动中…"
-      : online ? "底盘在线" : "底盘离线";
+  const phaseLabel = chassis.phase === "bootstrap" ? "正在安装运行环境…" : chassis.phase === "starting" ? "底盘启动中…" : online ? "底盘在线" : "底盘离线";
   const visibleSessions = [
-    ...Object.entries(queueState.sessions).filter(([id, state]) => state.draft && (id === sessionId || state.busy || state.pendingCount || state.error)).map(([id]) => ({ id, title: "新对话" })),
+    ...Object.entries(queueState.sessions).filter(([id, s]) => s.draft && (id === sessionId || s.busy || s.pendingCount || s.error)).map(([id]) => ({ id, title: "新对话" })),
     ...sessions,
   ];
   const lastAssistantId = [...messages].reverse().find((m) => m.role === "assistant")?.id;
@@ -258,27 +235,15 @@ export default function App() {
           <div className="brand-mark">MOSS</div>
           <div className="brand-sub">数字员工 · 莫丝{config?.appVersion ? ` · ${config.appVersion}` : ""}</div>
         </div>
-        <button className="btn primary" onClick={newChat} disabled={!online}>
-          新对话
-        </button>
+        <button className="btn primary" onClick={newChat} disabled={!online}>新对话</button>
         <div className="session-list">
           {visibleSessions.map((s) => {
             const state = queueState.sessions[s.id];
+            const tag = state?.stopping ? " · 停止中" : state?.busy ? " · 运行中" : state?.pendingCount ? " · 排队中" : "";
             return (
-              <div
-                key={s.id}
-                className={`session-item ${s.id === sessionId ? "active" : ""}`}
-                onClick={() => openSession(s.id)}
-              >
-                <span className="session-title">{s.title}{state?.stopping ? " · 停止中" : state?.busy ? " · 运行中" : state?.pendingCount ? " · 排队中" : ""}</span>
-                <button
-                  className="icon-btn"
-                  disabled={state?.deleting}
-                  onClick={(e) => { e.stopPropagation(); void removeSession(s.id); }}
-                  aria-label="删除"
-                >
-                  ×
-                </button>
+              <div key={s.id} className={`session-item ${s.id === sessionId ? "active" : ""}`} onClick={() => openSession(s.id)}>
+                <span className="session-title">{s.title}{tag}</span>
+                <button className="icon-btn" disabled={state?.deleting} onClick={(e) => { e.stopPropagation(); void removeSession(s.id); }} aria-label="删除">×</button>
               </div>
             );
           })}
@@ -301,27 +266,20 @@ export default function App() {
             <select value={provider} onChange={(e) => setProvider(e.target.value)}>
               {PROVIDERS.map((p) => {
                 const meta = health?.providers?.[p.id];
-                const label = meta?.label || p.label;
-                const model = meta?.model ? ` · ${meta.model}` : "";
-                const ready = meta?.ready === false ? " · 未配置" : "";
-                return <option key={p.id} value={p.id}>{label}{model}{ready}</option>;
+                return (
+                  <option key={p.id} value={p.id}>
+                    {meta?.label || p.label}{meta?.model ? ` · ${meta.model}` : ""}{meta?.ready === false ? " · 未配置" : ""}
+                  </option>
+                );
               })}
             </select>
             {provider === "codex-harness" && codexAccount?.ready === false ? (
-              <button className="link-btn" onClick={loginCodex} disabled={codexLoginBusy}>
-                {codexLoginBusy ? "等待登录…" : "登录 ChatGPT"}
-              </button>
+              <button className="link-btn" onClick={loginCodex} disabled={codexLoginBusy}>{codexLoginBusy ? "等待登录…" : "登录 ChatGPT"}</button>
             ) : null}
           </div>
         </header>
 
-        <section
-          className="chat"
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-          }}
-        >
+        <section className="chat" onScroll={(e) => { const el = e.currentTarget; stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
           <div className="chat-inner">
             {messages.length === 0 && (
               <div className="empty">
@@ -332,66 +290,39 @@ export default function App() {
                     : chassis.detail || "首次启动会自动安装 Python 依赖到 ~/.moss/venv。若失败，点左下角「重试」。"}
                 </p>
                 {!online && window.moss?.restartChassis ? (
-                  <button className="btn primary" onClick={restartChassis} disabled={restarting}>
-                    {restarting ? "正在重启…" : "启动底盘"}
-                  </button>
+                  <button className="btn primary" onClick={restartChassis} disabled={restarting}>{restarting ? "正在重启…" : "启动底盘"}</button>
                 ) : null}
               </div>
             )}
             {messages.map((m) => (
               <article key={m.id} className={`bubble ${m.role}`}>
                 <div className="role">{m.role === "user" ? "你" : "莫丝"}</div>
-                {m.role === "assistant" && m.tools?.length ? (
-                  <div className="tool-rail">
-                    {m.tools.map((t, i) => (
-                      <span key={`${t.name}-${i}`} className="tool-chip done" title={t.preview || t.name}>
-                        {t.name}
-                        {t.preview ? <em className="tool-preview">{t.preview.length > 42 ? `${t.preview.slice(0, 42)}…` : t.preview}</em> : null}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                {m.role === "assistant" && m.thinking ? (
-                  <details className="thinking">
-                    <summary>思考过程</summary>
-                    <pre>{m.thinking}</pre>
-                  </details>
-                ) : null}
-                {m.role === "assistant" ? (
-                  <div className="content md" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content || (busy ? "…" : "")) }} />
-                ) : <div className="content">{m.content}</div>}
+                {m.role === "assistant" && <ToolRail tools={m.tools} />}
+                {m.role === "assistant" && m.thinking ? <details className="thinking"><summary>思考过程</summary><pre>{m.thinking}</pre></details> : null}
+                {m.role === "assistant"
+                  ? <div className="content md" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content || (busy ? "…" : "")) }} />
+                  : <div className="content">{m.content}</div>}
                 {m.role === "assistant" && m.content && !(busy && m.id === lastAssistantId) ? (
                   <div className="msg-actions">
-                    <button type="button" className="link-btn" onClick={() => copyText(m.content)}>复制</button>
+                    <button type="button" className="link-btn" onClick={() => navigator.clipboard?.writeText(m.content)}>复制</button>
                     {m.id === lastAssistantId ? (
-                      <button type="button" className="link-btn" onClick={regenerateLast} disabled={!online || queueState.busy || queueState.pending.length > 0}>
-                        重新生成
-                      </button>
+                      <button type="button" className="link-btn" onClick={regenerateLast} disabled={!online || queueState.busy || queueState.pending.length > 0}>重新生成</button>
                     ) : null}
                   </div>
                 ) : null}
               </article>
             ))}
-            {liveTools.length ? (
-              <div className="tool-rail">
-                {liveTools.map((t, i) => (
-                  <span key={`${t.name}-${t.state}-${i}`} className={`tool-chip ${t.state}`} title={t.preview || t.name}>
-                    {t.state === "running" ? "using computer · " : ""}{t.name}
-                    {t.preview ? <em className="tool-preview">{t.preview.length > 42 ? `${t.preview.slice(0, 42)}…` : t.preview}</em> : null}
-                  </span>
-                ))}
-              </div>
-            ) : null}
+            <ToolRail tools={liveTools} live />
             {thinking && busy ? <div className="live-thinking"><span>思考中</span><pre>{thinking.slice(-480)}</pre></div> : null}
-            {approvals.map((approval) => (
-              <section className="approval" key={approval.approvalId} aria-label="操作确认">
-                <strong>{approval.title || (approval.kind === "shell" ? "确认终端命令" : "确认文件修改")}</strong>
-                <pre>{typeof approval.detail === "string" ? approval.detail : JSON.stringify(approval.detail, null, 2)}</pre>
+            {approvals.map((a) => (
+              <section className="approval" key={a.approvalId} aria-label="操作确认">
+                <strong>{a.title || (a.kind === "shell" ? "确认终端命令" : "确认文件修改")}</strong>
+                <pre>{typeof a.detail === "string" ? a.detail : JSON.stringify(a.detail, null, 2)}</pre>
                 <div className="send-group">
-                  <button type="button" className="btn primary" disabled={approval.resolving || stopping} onClick={() => queue.resolveApproval(sessionId, approval.approvalId, true)}>
-                    {approval.resolving ? "提交中…" : "允许一次"}
+                  <button type="button" className="btn primary" disabled={a.resolving || stopping} onClick={() => queue.resolveApproval(sessionId, a.approvalId, true)}>
+                    {a.resolving ? "提交中…" : "允许一次"}
                   </button>
-                  <button type="button" className="btn" disabled={approval.resolving || stopping} onClick={() => queue.resolveApproval(sessionId, approval.approvalId, false)}>拒绝</button>
+                  <button type="button" className="btn" disabled={a.resolving || stopping} onClick={() => queue.resolveApproval(sessionId, a.approvalId, false)}>拒绝</button>
                 </div>
               </section>
             ))}
@@ -418,29 +349,18 @@ export default function App() {
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder={online
-                ? stopping ? "正在等待底盘停止…" : queueState.busy ? "生成中… Enter 可排队下一条，Esc 停止本会话" : "交给莫丝… 例如：打开 https://github.com"
-                : "底盘离线，等待连接"}
+              placeholder={online ? (stopping ? "正在等待底盘停止…" : queueState.busy ? "生成中… Enter 可排队下一条，Esc 停止本会话" : "交给莫丝… 例如：打开 https://github.com") : "底盘离线，等待连接"}
               rows={2}
               disabled={!online || stopping || currentSession.deleting}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }}
             />
             {busy || queueLen > 0 ? (
               <div className="send-group">
                 {input.trim() ? <button className="btn primary send" onClick={() => send()} disabled={!online || stopping || currentSession.deleting} title="加入队列">排队</button> : null}
-                <button className="btn send stop" onClick={stop} disabled={stopping} title="Esc">
-                  {stopping ? "停止中…" : "停止"}
-                </button>
+                <button className="btn send stop" onClick={stop} disabled={stopping} title="Esc">{stopping ? "停止中…" : "停止"}</button>
               </div>
             ) : (
-              <button className="btn primary send" onClick={() => send()} disabled={!input.trim() || !online || currentSession.deleting}>
-                {queueState.busy ? "排队" : "发送"}
-              </button>
+              <button className="btn primary send" onClick={() => send()} disabled={!input.trim() || !online || currentSession.deleting}>{queueState.busy ? "排队" : "发送"}</button>
             )}
           </footer>
         </div>

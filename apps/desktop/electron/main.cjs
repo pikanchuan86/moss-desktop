@@ -5,9 +5,7 @@ const crypto = require("node:crypto");
 const { ensureInstallationToken } = require("./runtime-token.cjs");
 const { runCommand, abortError } = require("./runtime-process.cjs");
 const { BackendRuntime } = require("./runtime-backend.cjs");
-const {
-  uiLocation, isTrustedUrl, assertTrustedSender, isExternalHttpUrl, createProtocolHandler,
-} = require("./runtime-security.cjs");
+const { uiLocation, isTrustedUrl, assertTrustedSender, isExternalHttpUrl, createProtocolHandler } = require("./runtime-security.cjs");
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "moss", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
@@ -15,12 +13,17 @@ protocol.registerSchemesAsPrivileged([
 
 const isDev = !app.isPackaged;
 const home = process.env.MOSS_HOME ? path.resolve(process.env.MOSS_HOME) : path.join(app.getPath("home"), ".moss");
-// An explicitly isolated MOSS_HOME also isolates Chromium storage and the lock.
 if (process.env.MOSS_HOME) {
   const userData = path.join(home, "electron");
   fs.mkdirSync(userData, { recursive: true, mode: 0o700 });
   app.setPath("userData", userData);
 }
+
+const logFile = path.join(home, "logs", "chassis.log");
+const repoRoot = () => (isDev ? path.resolve(__dirname, "../../..") : process.resourcesPath);
+const chassisDir = () => path.join(repoRoot(), isDev ? "services/chassis" : "chassis");
+const soulPath = () => path.join(repoRoot(), "assets/moss/SOUL.md");
+const runtimeVenvPython = () => path.join(home, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 
 let mainWindow = null;
 let chassisToken = "";
@@ -29,21 +32,14 @@ let isQuitting = false;
 let mayQuit = false;
 let quitTask = null;
 const preparationProcesses = new Set();
-let chassisState = { ok: false, phase: "idle", detail: "", python: "", apiBase: "", instanceId: "", logPath: logPath() };
+let chassisState = { ok: false, phase: "idle", detail: "", python: "", apiBase: "", instanceId: "", logPath: logFile };
 
-function logPath() {
-  return path.join(home, "logs", "chassis.log");
-}
-
-function safeText(value) {
-  const text = String(value);
-  return chassisToken ? text.split(chassisToken).join("[redacted]") : text;
-}
+const safeText = (value) => (chassisToken ? String(value).split(chassisToken).join("[redacted]") : String(value));
 
 function appendLog(line) {
   try {
-    fs.mkdirSync(path.dirname(logPath()), { recursive: true });
-    fs.appendFileSync(logPath(), `[${new Date().toISOString()}] ${safeText(line)}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${safeText(line)}\n`, { encoding: "utf8", mode: 0o600 });
   } catch (_) { /* logging must not prevent cleanup */ }
 }
 
@@ -59,27 +55,12 @@ function ensureMossHome() {
   chassisToken = ensureInstallationToken(home);
   const envExample = path.join(home, ".env");
   if (!fs.existsSync(envExample)) {
-    fs.writeFileSync(envExample, [
-      "# 莫丝桌面 · 模型密钥(也可复用 ~/.hermes/.env)",
-      "# STEP_KEY=", "# KIMI_API_KEY=", "# DEEPSEEK_KEY=", "# TAVILY_API_KEY=", "",
-    ].join("\n"), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.writeFileSync(
+      envExample,
+      "# 莫丝桌面 · 模型密钥(也可复用 ~/.hermes/.env)\n# STEP_KEY=\n# KIMI_API_KEY=\n# DEEPSEEK_KEY=\n# TAVILY_API_KEY=\n",
+      { encoding: "utf8", mode: 0o600, flag: "wx" },
+    );
   }
-}
-
-function repoRoot() {
-  return isDev ? path.resolve(__dirname, "../../..") : process.resourcesPath;
-}
-
-function chassisDir() {
-  return path.join(repoRoot(), isDev ? "services/chassis" : "chassis");
-}
-
-function soulPath() {
-  return path.join(repoRoot(), "assets/moss/SOUL.md");
-}
-
-function runtimeVenvPython() {
-  return path.join(home, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 }
 
 function runPreparation(command, args, options) {
@@ -92,9 +73,7 @@ function runPreparation(command, args, options) {
   });
 }
 
-async function stopPreparationProcesses() {
-  await Promise.all([...preparationProcesses].map((owned) => owned.stop()));
-}
+const stopPreparationProcesses = () => Promise.all([...preparationProcesses].map((owned) => owned.stop()));
 
 async function findBasePython(signal) {
   const userHome = app.getPath("home");
@@ -115,10 +94,8 @@ async function findBasePython(signal) {
     if (signal.aborted) throw abortError(signal);
     if (path.isAbsolute(bin) && !fs.existsSync(bin)) continue;
     try {
-      const result = await runPreparation(bin, ["-c", "import sys; assert sys.version_info>=(3,10); print(sys.executable)"], {
-        signal, timeoutMs: 5000,
-      });
-      if (result.code === 0) return result.stdout.trim() || bin;
+      const res = await runPreparation(bin, ["-c", "import sys; assert sys.version_info>=(3,10); print(sys.executable)"], { signal, timeoutMs: 5000 });
+      if (res.code === 0) return res.stdout.trim() || bin;
     } catch (error) {
       if (signal.aborted || error.code === "MOSS_CHILD_STILL_RUNNING") throw error;
     }
@@ -151,17 +128,15 @@ async function ensureRuntimeVenv(signal, setState) {
   if (!fs.existsSync(venvPy)) {
     setState({ phase: "bootstrap", detail: "正在创建本机 Python 虚拟环境…" });
     const created = await runPreparation(base, ["-m", "venv", path.join(home, "venv")], { signal, timeoutMs: 60000, onOutput: appendLog });
-    if (created.code !== 0) throw new Error(`创建 venv 失败，详见 ${logPath()}`);
+    if (created.code !== 0) throw new Error(`创建 venv 失败，详见 ${logFile}`);
   }
 
   setState({ phase: "bootstrap", detail: "安装底盘依赖（首次可能需一两分钟）…" });
   const pip = await runPreparation(venvPy, ["-m", "pip", "install", "-U", "pip", "-r", reqs], {
-    signal, timeoutMs: 300000,
-    env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1" },
-    onOutput: appendLog,
+    signal, timeoutMs: 300000, env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1" }, onOutput: appendLog,
   });
   appendLog(`pip status=${pip.code}`);
-  if (pip.code !== 0) throw new Error(`安装依赖失败，详见 ${logPath()}`);
+  if (pip.code !== 0) throw new Error(`安装依赖失败，详见 ${logFile}`);
   fs.writeFileSync(marker, want, "utf8");
   return venvPy;
 }
@@ -169,8 +144,7 @@ async function ensureRuntimeVenv(signal, setState) {
 function createWindow(ui) {
   const window = new BrowserWindow({
     width: 1180, height: 760, minWidth: 880, minHeight: 560,
-    titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 }, backgroundColor: "#ffffff",
-    show: true,
+    titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 }, backgroundColor: "#ffffff", show: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, webviewTag: false,
@@ -178,28 +152,17 @@ function createWindow(ui) {
   });
   mainWindow = window;
   const openExternal = (url) => {
-    if (isExternalHttpUrl(url)) shell.openExternal(url).catch((error) => appendLog(`open link failed: ${error.message}`));
+    if (isExternalHttpUrl(url)) shell.openExternal(url).catch((e) => appendLog(`open link failed: ${e.message}`));
   };
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (!isTrustedUrl(url, ui.origin)) openExternal(url);
-    return { action: "deny" };
-  });
-  window.webContents.on("will-navigate", (event, url) => {
-    if (!isTrustedUrl(url, ui.origin)) {
-      event.preventDefault();
-      openExternal(url);
-    }
-  });
-  window.webContents.on("will-frame-navigate", (event) => {
-    if (!event.isMainFrame && !isTrustedUrl(event.url, ui.origin)) event.preventDefault();
-  });
-  window.webContents.on("will-redirect", (event, url) => {
-    if (!isTrustedUrl(url, ui.origin)) event.preventDefault();
-  });
-  window.webContents.on("will-attach-webview", (event) => event.preventDefault());
-  window.webContents.on("did-finish-load", () => sendState(window, ui.origin));
+  const wc = window.webContents;
+  wc.setWindowOpenHandler(({ url }) => { if (!isTrustedUrl(url, ui.origin)) openExternal(url); return { action: "deny" }; });
+  wc.on("will-navigate", (e, url) => { if (!isTrustedUrl(url, ui.origin)) { e.preventDefault(); openExternal(url); } });
+  wc.on("will-frame-navigate", (e) => { if (!e.isMainFrame && !isTrustedUrl(e.url, ui.origin)) e.preventDefault(); });
+  wc.on("will-redirect", (e, url) => { if (!isTrustedUrl(url, ui.origin)) e.preventDefault(); });
+  wc.on("will-attach-webview", (e) => e.preventDefault());
+  wc.on("did-finish-load", () => sendState(window, ui.origin));
   window.on("closed", () => { if (mainWindow === window) mainWindow = null; });
-  window.loadURL(ui.url).catch((error) => appendLog(`UI load failed: ${error.message}`));
+  window.loadURL(ui.url).catch((e) => appendLog(`UI load failed: ${e.message}`));
   return window;
 }
 
@@ -212,32 +175,21 @@ function runApp() {
     getToken: () => chassisToken,
     log: appendLog,
     onState: (state) => {
-      chassisState = { ...state, detail: safeText(state.detail), logPath: logPath() };
+      chassisState = { ...state, detail: safeText(state.detail), logPath: logFile };
       sendState(mainWindow, ui.origin);
     },
   });
 
-  const trusted = (handler) => async (event, ...args) => {
-    assertTrustedSender(event, mainWindow, ui.origin);
-    return handler(...args);
-  };
+  const trusted = (handler) => async (event, ...args) => { assertTrustedSender(event, mainWindow, ui.origin); return handler(...args); };
   ipcMain.handle("moss:config", trusted(() => ({
     port: chassisState.apiBase ? Number(new URL(chassisState.apiBase).port) : null,
-    token: chassisToken,
-    apiBase: chassisState.apiBase,
-    instanceId: chassisState.instanceId,
-    appVersion: app.getVersion(),
-    mossHome: home,
-    chassis: chassisState,
+    token: chassisToken, apiBase: chassisState.apiBase, instanceId: chassisState.instanceId,
+    appVersion: app.getVersion(), mossHome: home, chassis: chassisState,
   })));
   ipcMain.handle("moss:chassis-state", trusted(() => chassisState));
   ipcMain.handle("moss:restart-chassis", trusted(async () => {
-    try {
-      await runtime.restart();
-      return { ok: true, chassis: chassisState };
-    } catch (error) {
-      return { ok: false, error: safeText(error.message || error), chassis: chassisState };
-    }
+    try { await runtime.restart(); return { ok: true, chassis: chassisState }; }
+    catch (error) { return { ok: false, error: safeText(error.message || error), chassis: chassisState }; }
   }));
 
   app.on("second-instance", () => {
@@ -251,18 +203,11 @@ function runApp() {
   app.whenReady().then(() => {
     protocol.handle("moss", createProtocolHandler(path.join(__dirname, "../dist"), net.fetch.bind(net)));
     createWindow(ui);
-    // A visible window exists before probing Python or preparing its environment.
-    void runtime.start().catch((error) => appendLog(`start failed: ${error.message || error}`));
-    app.on("activate", () => {
-      if (!isQuitting && BrowserWindow.getAllWindows().length === 0) createWindow(ui);
-    });
-  }).catch((error) => {
-    appendLog(`application startup failed: ${error.message || error}`);
-    app.quit();
-  });
-  app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
-  });
+    void runtime.start().catch((e) => appendLog(`start failed: ${e.message || e}`));
+    app.on("activate", () => { if (!isQuitting && BrowserWindow.getAllWindows().length === 0) createWindow(ui); });
+  }).catch((e) => { appendLog(`application startup failed: ${e.message || e}`); app.quit(); });
+
+  app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
   app.on("before-quit", (event) => {
     if (mayQuit) return;
     event.preventDefault();
@@ -272,7 +217,6 @@ function runApp() {
       mayQuit = true;
       app.quit();
     }).catch((error) => {
-      // Keep the owner alive if the OS did not acknowledge exit; do not orphan it.
       appendLog(`shutdown failed: ${error.message || error}`);
       chassisState = { ...chassisState, ok: false, phase: "error", detail: safeText(error.message), apiBase: "" };
       sendState(mainWindow, ui.origin);

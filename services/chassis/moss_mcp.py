@@ -7,11 +7,7 @@ from mcp.server.fastmcp import FastMCP
 from desktop_control import open_path, open_url, screenshot
 from store import init_db, list_memory, upsert_memory
 
-mcp = FastMCP(
-    "moss",
-    instructions="MOSS 的本机长期记忆和 macOS 产品操作。",
-    log_level="ERROR",
-)
+mcp = FastMCP("moss", instructions="MOSS 的本机长期记忆和 macOS 产品操作。", log_level="ERROR")
 
 
 @mcp.tool()

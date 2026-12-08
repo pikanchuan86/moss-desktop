@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-from desktop_control import CONTROL_TOOLS, ControlError, control_dispatch
+from desktop_control import CONTROL_TOOLS, ControlError, _spec, control_dispatch
 from run_control import ApprovalDenied
 from settings import PROXY_URL, TAVILY_KEY
 from store import list_memory, upsert_memory
@@ -18,50 +18,14 @@ class ToolError(RuntimeError):
 
 
 _WEB_TOOLS = [
-    {
-        "name": "web_search",
-        "description": "联网搜索。用于核实实时/可变的事实(新闻、数据、近况)。返回标题+摘要+URL。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "搜索关键词"},
-                "max_results": {"type": "integer", "default": 5},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "web_fetch",
-        "description": "抓取一个网页 URL 的正文文本(截断)。用于读取来源原文。",
-        "parameters": {
-            "type": "object",
-            "properties": {"url": {"type": "string"}},
-            "required": ["url"],
-        },
-    },
-    {
-        "name": "memory_write",
-        "description": "把应跨会话记住的偏好/事实写入本机记忆(只写主人命名空间)。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "content": {"type": "string", "description": "要记住的一句话"},
-                "kind": {"type": "string", "description": "note|preference|fact", "default": "note"},
-            },
-            "required": ["content"],
-        },
-    },
-    {
-        "name": "memory_list",
-        "description": "列出本机跨会话记忆。",
-        "parameters": {
-            "type": "object",
-            "properties": {"limit": {"type": "integer", "default": 20}},
-        },
-    },
+    _spec("web_search", "联网搜索。用于核实实时/可变的事实(新闻、数据、近况)。返回标题+摘要+URL。", {"query": {"type": "string", "description": "搜索关键词"}, "max_results": {"type": "integer", "default": 5}}, ["query"]),
+    _spec("web_fetch", "抓取一个网页 URL 的正文文本(截断)。用于读取来源原文。", {"url": {"type": "string"}}, ["url"]),
+    _spec("memory_write", "把应跨会话记住的偏好/事实写入本机记忆(只写主人命名空间)。", {"content": {"type": "string", "description": "要记住的一句话"}, "kind": {"type": "string", "description": "note|preference|fact", "default": "note"}}, ["content"]),
+    _spec("memory_list", "列出本机跨会话记忆。", {"limit": {"type": "integer", "default": 20}}),
 ]
 
 _proxy_client: httpx.AsyncClient | None = None
+_TAG_RE = re.compile(r"<(script|style|noscript)[\s\S]*?</\1>|<[^>]+>", re.I)
 
 
 def proxy_client() -> httpx.AsyncClient:
@@ -81,27 +45,14 @@ async def web_search(query: str, max_results: int = 5) -> str:
         raise ToolError("web_search 未配置(缺 TAVILY_API_KEY)")
     resp = await proxy_client().post(
         "https://api.tavily.com/search",
-        json={
-            "api_key": TAVILY_KEY,
-            "query": query,
-            "max_results": max(1, min(8, int(max_results or 5))),
-            "include_answer": False,
-        },
+        json={"api_key": TAVILY_KEY, "query": query, "max_results": max(1, min(8, int(max_results or 5))), "include_answer": False},
     )
     if resp.status_code != 200:
         raise ToolError(f"web_search HTTP {resp.status_code}: {resp.text[:200]}")
     results = resp.json().get("results") or []
     if not results:
         return "没有搜到结果。"
-    lines = []
-    for item in results:
-        lines.append(
-            f"- {item.get('title', '')}\n  {str(item.get('content', ''))[:300]}\n  URL: {item.get('url', '')}"
-        )
-    return "\n".join(lines)
-
-
-_TAG_RE = re.compile(r"<(script|style|noscript)[\s\S]*?</\1>|<[^>]+>", re.I)
+    return "\n".join(f"- {r.get('title', '')}\n  {str(r.get('content', ''))[:300]}\n  URL: {r.get('url', '')}" for r in results)
 
 
 async def web_fetch(url: str) -> str:
@@ -110,11 +61,8 @@ async def web_fetch(url: str) -> str:
     resp = await proxy_client().get(url)
     if resp.status_code >= 400:
         raise ToolError(f"web_fetch HTTP {resp.status_code}")
-    text = _TAG_RE.sub(" ", resp.text)
-    text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-    if not text:
-        return "(页面无可读文本)"
-    return text[:6000]
+    text = html.unescape(re.sub(r"\s+", " ", _TAG_RE.sub(" ", resp.text))).strip()
+    return text[:6000] if text else "(页面无可读文本)"
 
 
 async def memory_write(content: str, kind: str = "note") -> str:
@@ -126,9 +74,7 @@ async def memory_write(content: str, kind: str = "note") -> str:
 
 async def memory_list(limit: int = 20) -> str:
     items = list_memory(max(1, min(50, int(limit or 20))))
-    if not items:
-        return "暂无跨会话记忆。"
-    return "\n".join(f"- [{m['kind']}] {m['content']}" for m in items)
+    return "\n".join(f"- [{m['kind']}] {m['content']}" for m in items) if items else "暂无跨会话记忆。"
 
 
 async def _wrap_control(coro):
@@ -139,13 +85,11 @@ async def _wrap_control(coro):
 
 
 async def tools_for_intent(_intent: str = "normal"):
-    specs = list(_WEB_TOOLS) + list(CONTROL_TOOLS)
     dispatch = {
         "web_search": lambda a: web_search(a.get("query", ""), a.get("max_results", 5)),
         "web_fetch": lambda a: web_fetch(a.get("url", "")),
         "memory_write": lambda a: memory_write(a.get("content", ""), a.get("kind", "note")),
         "memory_list": lambda a: memory_list(a.get("limit", 20)),
+        **{name: (lambda a, _fn=fn: _wrap_control(_fn(a))) for name, fn in control_dispatch().items()},
     }
-    for name, fn in control_dispatch().items():
-        dispatch[name] = lambda a, _fn=fn: _wrap_control(_fn(a))
-    return specs, dispatch
+    return list(_WEB_TOOLS) + list(CONTROL_TOOLS), dispatch

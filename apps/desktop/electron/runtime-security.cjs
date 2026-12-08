@@ -15,23 +15,17 @@ function appOrigin(value) {
 function uiLocation(isDev, configuredUrl) {
   if (!isDev) return { url: "moss://app/", origin: "moss://app" };
   const url = new URL(configuredUrl || "http://127.0.0.1:5173");
-  if (!["http:", "https:"].includes(url.protocol) ||
-      !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
-      url.username || url.password) {
+  if (!["http:", "https:"].includes(url.protocol) || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) || url.username || url.password) {
     throw new Error("MOSS_UI_URL 必须是本机 HTTP(S) 地址");
   }
   return { url: url.href, origin: url.origin };
 }
 
-function isTrustedUrl(url, expectedOrigin) {
-  return appOrigin(url) === expectedOrigin;
-}
+const isTrustedUrl = (url, expectedOrigin) => appOrigin(url) === expectedOrigin;
 
 function assertTrustedSender(event, window, expectedOrigin) {
   const contents = window?.webContents;
-  if (!contents || window.isDestroyed() || event.sender !== contents ||
-      !event.senderFrame || event.senderFrame !== contents.mainFrame ||
-      !isTrustedUrl(event.senderFrame.url, expectedOrigin)) {
+  if (!contents || window.isDestroyed() || event.sender !== contents || !event.senderFrame || event.senderFrame !== contents.mainFrame || !isTrustedUrl(event.senderFrame.url, expectedOrigin)) {
     throw new Error("拒绝非本应用页面的 IPC 请求");
   }
 }
@@ -48,23 +42,19 @@ function inside(root, file) {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-// Resolve both lexical paths and symlinks; a packaged route can only read dist.
 async function resolveAsset(urlString, distPath, fileSystem = fs) {
   if (appOrigin(urlString) !== "moss://app") throw new Error("Invalid origin");
   const rawPath = urlString.match(/^moss:\/\/[^/?#]+([^?#]*)/i)?.[1];
   if (rawPath === undefined) throw new Error("Invalid URL");
   const decoded = decodeURIComponent(rawPath || "/");
-  if (decoded.includes("\\") || /[\u0000-\u001f\u007f]/.test(decoded) ||
-      decoded.split("/").some((segment) => segment === ".." || segment === ".")) {
+  if (decoded.includes("\\") || /[\u0000-\u001f\u007f]/.test(decoded) || decoded.split("/").some((s) => s === ".." || s === ".")) {
     throw new Error("Invalid asset path");
   }
   const root = await fileSystem.realpath(distPath);
   const target = path.resolve(root, `.${decoded === "/" ? "/index.html" : decoded}`);
   if (!inside(root, target)) throw new Error("Invalid asset path");
   const realTarget = await fileSystem.realpath(target);
-  if (!inside(root, realTarget) || !(await fileSystem.stat(realTarget)).isFile()) {
-    throw new Error("Invalid asset path");
-  }
+  if (!inside(root, realTarget) || !(await fileSystem.stat(realTarget)).isFile()) throw new Error("Invalid asset path");
   return realTarget;
 }
 
@@ -80,7 +70,4 @@ function createProtocolHandler(distPath, fetchFile, fileSystem = fs) {
   };
 }
 
-module.exports = {
-  appOrigin, uiLocation, isTrustedUrl, assertTrustedSender, isExternalHttpUrl,
-  resolveAsset, createProtocolHandler,
-};
+module.exports = { appOrigin, uiLocation, isTrustedUrl, assertTrustedSender, isExternalHttpUrl, resolveAsset, createProtocolHandler };

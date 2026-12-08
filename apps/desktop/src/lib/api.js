@@ -19,8 +19,7 @@ export async function loadConfig() {
   const fragment = new URLSearchParams(window.location.hash.slice(1));
   let temporary = browserConfigs.get(window);
   if (fragment.has("mossApi") || fragment.has("mossToken")) {
-    const apiBase = fragment.get("mossApi");
-    const token = fragment.get("mossToken");
+    const [apiBase, token] = [fragment.get("mossApi"), fragment.get("mossToken")];
     fragment.delete("mossApi");
     fragment.delete("mossToken");
     const rest = fragment.toString();
@@ -33,7 +32,7 @@ export async function loadConfig() {
     try {
       const saved = JSON.parse(window.sessionStorage.getItem(DEV_CONFIG_KEY) || "null");
       if (saved?.apiBase && saved?.token) temporary = { apiBase: localApiOrigin(saved.apiBase), token: saved.token };
-    } catch { /* an invalid/expired tab configuration is not a connection */ }
+    } catch { /* ignore invalid tab config */ }
     if (temporary) browserConfigs.set(window, temporary);
   }
   return {
@@ -52,10 +51,7 @@ async function readNdjson(res, { onEvent, onRun, sessionId }) {
   let buffer = "";
   let complete = false;
   const reportRun = (id) => {
-    if (id && !seenRuns.has(id)) {
-      seenRuns.add(id);
-      onRun?.(id, sid);
-    }
+    if (id && !seenRuns.has(id)) { seenRuns.add(id); onRun?.(id, sid); }
   };
   const emit = (line) => {
     if (!line.trim()) return;
@@ -64,24 +60,20 @@ async function readNdjson(res, { onEvent, onRun, sessionId }) {
     onEvent?.(event, sid);
   };
   try {
-    // Report the ID before the first body read, including a stalled/empty stream.
     reportRun(res.headers.get("X-Moss-Run-Id"));
-    while (true) {
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
-      for (const line of lines) emit(line);
+      lines.forEach(emit);
     }
-    buffer += decoder.decode();
-    emit(buffer);
+    emit(buffer + decoder.decode());
     complete = true;
     return sid;
   } finally {
-    if (!complete) {
-      try { await reader.cancel(); } catch { /* the connection may already be closed */ }
-    }
+    if (!complete) { try { await reader.cancel(); } catch { /* stream already closed */ } }
     reader.releaseLock();
   }
 }
@@ -89,13 +81,10 @@ async function readNdjson(res, { onEvent, onRun, sessionId }) {
 export function createClient(config) {
   if (!config?.apiBase || !config?.token) throw new Error("底盘连接配置尚未就绪");
   const apiBase = localApiOrigin(config.apiBase);
-  const headers = {
-    Authorization: `Bearer ${config.token}`,
-    "Content-Type": "application/json",
-  };
+  const headers = { Authorization: `Bearer ${config.token}`, "Content-Type": "application/json" };
+  const esc = encodeURIComponent;
 
-  async function json(path, options = {}) {
-    const { signal, timeoutMs = 15000, ...request } = options;
+  async function json(path, { signal, timeoutMs = 15000, ...request } = {}) {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new Error("请求超时")), timeoutMs);
     try {
@@ -110,33 +99,25 @@ export function createClient(config) {
       clearTimeout(timer);
     }
   }
-  const idPath = (id) => encodeURIComponent(id);
+  const post = (path, body = {}) => json(path, { method: "POST", body: JSON.stringify(body) });
+
   return {
     health: () => json("/health"),
     listSessions: () => json("/sessions"),
-    createSession: (title = "新对话") =>
-      json("/sessions", { method: "POST", body: JSON.stringify({ title }) }),
-    getSession: (id) => json(`/sessions/${idPath(id)}`),
-    deleteSession: (id) => json(`/sessions/${idPath(id)}`, { method: "DELETE" }),
-    getRun: (id) => json(`/runs/${idPath(id)}`),
-    cancelRun: (id) => json(`/runs/${idPath(id)}/cancel`, { method: "POST", body: "{}" }),
-    resolveApproval: (runId, approvalId, approved) => json(`/runs/${idPath(runId)}/approvals/${idPath(approvalId)}`, {
-      method: "POST", body: JSON.stringify({ approved: Boolean(approved) }),
-    }),
+    createSession: (title = "新对话") => post("/sessions", { title }),
+    getSession: (id) => json(`/sessions/${esc(id)}`),
+    deleteSession: (id) => json(`/sessions/${esc(id)}`, { method: "DELETE" }),
+    getRun: (id) => json(`/runs/${esc(id)}`),
+    cancelRun: (id) => post(`/runs/${esc(id)}/cancel`),
+    resolveApproval: (runId, approvalId, approved) => post(`/runs/${esc(runId)}/approvals/${esc(approvalId)}`, { approved: Boolean(approved) }),
     codexAccount: () => json("/codex/account"),
-    codexLogin: () => json("/codex/login", { method: "POST", body: "{}" }),
+    codexLogin: () => post("/codex/login"),
     async chat({ sessionId, prompt, provider = "default", regenerate = false, requestId, onEvent, onRun, signal }) {
       const res = await fetch(`${apiBase}/chat`, {
-        method: "POST",
-        headers,
-        signal,
+        method: "POST", headers, signal,
         body: JSON.stringify({
-          sessionId,
-          metadata: { requestId },
-          lang: "zh",
-          regenerate: Boolean(regenerate),
-          model: { provider },
-          messages: prompt ? [{ role: "user", content: prompt }] : [],
+          sessionId, metadata: { requestId }, lang: "zh", regenerate: Boolean(regenerate),
+          model: { provider }, messages: prompt ? [{ role: "user", content: prompt }] : [],
         }),
       });
       if (!res.ok) throw new Error((await res.text()) || res.statusText);

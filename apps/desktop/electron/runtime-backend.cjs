@@ -1,5 +1,6 @@
 const http = require("node:http");
 const crypto = require("node:crypto");
+const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
 const { abortError, spawnOwned } = require("./runtime-process.cjs");
 
@@ -14,20 +15,15 @@ function waitForReady(owned, instanceId, { signal, timeoutMs, log }) {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       owned.child.stdout.removeListener("data", onData);
-      if (error) reject(error);
-      else resolve(value);
+      error ? reject(error) : resolve(value);
     };
     const onAbort = () => finish(abortError(signal));
     const onData = (buffer) => {
       pending += decoder.write(buffer);
-      let end;
-      while ((end = pending.indexOf("\n")) >= 0 && !settled) {
+      for (let end; (end = pending.indexOf("\n")) >= 0 && !settled;) {
         const line = pending.slice(0, end).replace(/\r$/, "");
         pending = pending.slice(end + 1);
-        if (!line.startsWith("MOSS_READY ")) {
-          if (line) log(`[out] ${line}`);
-          continue;
-        }
+        if (!line.startsWith("MOSS_READY ")) { if (line) log(`[out] ${line}`); continue; }
         try {
           const ready = JSON.parse(line.slice("MOSS_READY ".length));
           if (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65535 || ready.instanceId !== instanceId) {
@@ -58,45 +54,31 @@ function healthProbe(port, token, signal, requestTimeoutMs, httpGet = http.get) 
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve(result);
+      error ? reject(error) : resolve(result);
     };
-    const cancel = (error) => {
-      finish(error);
-      response?.destroy();
-      request?.destroy();
-    };
+    const cancel = (error) => { finish(error); response?.destroy(); request?.destroy(); };
     const onAbort = () => cancel(abortError(signal));
     const timer = setTimeout(() => cancel(new Error("底盘健康请求超时")), requestTimeoutMs);
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) { onAbort(); return; }
     try {
-      request = httpGet({
-        host: "127.0.0.1",
-        port,
-        path: "/health",
-        headers: { Authorization: `Bearer ${token}` },
-        agent: false,
-      }, (res) => {
+      request = httpGet({ host: "127.0.0.1", port, path: "/health", headers: { Authorization: `Bearer ${token}` }, agent: false }, (res) => {
         response = res;
         if (settled) { res.destroy(); return; }
         let body = "";
         res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          body += chunk;
-          if (body.length > 65536) cancel(new Error("底盘健康响应过大"));
-        });
-        res.on("error", (error) => finish(error));
+        res.on("data", (chunk) => { body += chunk; if (body.length > 65536) cancel(new Error("底盘健康响应过大")); });
+        res.on("error", (err) => finish(err));
         res.on("aborted", () => finish(new Error("底盘健康响应中断")));
         res.on("end", () => {
           let data;
-          try { data = JSON.parse(body); } catch (_) { /* fails identity validation below */ }
+          try { data = JSON.parse(body); } catch (_) { /* fails validation below */ }
           finish(null, { status: res.statusCode, data });
         });
       });
-      request.on("error", (error) => finish(error));
-    } catch (error) {
-      finish(error);
+      request.on("error", (err) => finish(err));
+    } catch (err) {
+      finish(err);
     }
   });
 }
@@ -115,16 +97,10 @@ async function waitForHealth(port, token, instanceId, signal, options) {
   while (Date.now() < deadline) {
     if (signal.aborted) throw abortError(signal);
     let reply;
-    try {
-      reply = await healthProbe(port, token, signal, options.requestTimeoutMs, options.httpGet);
-    } catch (error) {
-      if (signal.aborted) throw abortError(signal);
-      // The socket is reserved before the server starts accepting requests.
-    }
+    try { reply = await healthProbe(port, token, signal, options.requestTimeoutMs, options.httpGet); }
+    catch (_) { if (signal.aborted) throw abortError(signal); }
     if (reply?.status === 200) {
-      if (reply.data?.product !== "moss" || reply.data?.instanceId !== instanceId) {
-        throw new Error("底盘健康检查身份不匹配");
-      }
+      if (reply.data?.product !== "moss" || reply.data?.instanceId !== instanceId) throw new Error("底盘健康检查身份不匹配");
       return;
     }
     if (reply?.status === 401 || reply?.status === 403) throw new Error("底盘健康检查认证失败");
@@ -136,16 +112,8 @@ async function waitForHealth(port, token, instanceId, signal, options) {
 class BackendRuntime {
   constructor(options) {
     this.options = {
-      readyTimeoutMs: 60000,
-      healthTimeoutMs: 30000,
-      requestTimeoutMs: 1000,
-      retryMs: 250,
-      graceMs: 15000,
-      forceMs: 3000,
-      createInstanceId: () => crypto.randomUUID(),
-      log: () => {},
-      onState: () => {},
-      ...options,
+      readyTimeoutMs: 60000, healthTimeoutMs: 30000, requestTimeoutMs: 1000, retryMs: 250, graceMs: 15000, forceMs: 3000,
+      createInstanceId: () => crypto.randomUUID(), log: () => {}, onState: () => {}, ...options,
     };
     this.state = { ok: false, phase: "idle", detail: "", python: "", apiBase: "", instanceId: "" };
     this.current = null;
@@ -158,8 +126,8 @@ class BackendRuntime {
     this.options.onState({ ...this.state });
   }
 
-  _enqueue(operation) {
-    const task = this.queue.then(operation);
+  _enqueue(op) {
+    const task = this.queue.then(op);
     this.queue = task.catch(() => {});
     return task;
   }
@@ -211,28 +179,21 @@ class BackendRuntime {
       const instanceId = this.options.createInstanceId();
       const token = this.options.getToken();
       if (!token || token === "moss-desktop-dev") throw new Error("底盘令牌尚未初始化");
+      const baseEnv = this.options.env || process.env;
       const env = {
-        ...(this.options.env || process.env),
-        MOSS_HOME: this.options.home,
-        MOSS_PORT: "0",
-        MOSS_TOKEN: token,
-        MOSS_INSTANCE_ID: instanceId,
-        MOSS_ALLOWED_ORIGINS: this.options.allowedOrigins,
-        MOSS_SOUL: this.options.soulPath,
-        PYTHONUNBUFFERED: "1",
+        ...baseEnv,
+        MOSS_HOME: this.options.home, MOSS_PORT: "0", MOSS_TOKEN: token, MOSS_INSTANCE_ID: instanceId,
+        MOSS_ALLOWED_ORIGINS: this.options.allowedOrigins, MOSS_SOUL: this.options.soulPath, PYTHONUNBUFFERED: "1",
+        PATH: `${path.dirname(python)}${path.delimiter}${baseEnv.PATH || ""}`,
       };
-      const path = require("node:path");
-      env.PATH = `${path.dirname(python)}${path.delimiter}${env.PATH || ""}`;
-      const owned = spawnOwned(python, ["app.py"], {
-        cwd: this.options.cwd, env, stdio: ["ignore", "pipe", "pipe"],
-      }, this.options);
+      const owned = spawnOwned(python, ["app.py"], { cwd: this.options.cwd, env, stdio: ["ignore", "pipe", "pipe"] }, this.options);
       record = { owned, instanceId };
       this.current = record;
       this._state({ python, instanceId, phase: "starting", detail: "等待底盘就绪…" });
       this.options.log(`chassis spawned pid=${owned.pid || "pending"} instance=${instanceId}`);
-      owned.child.stderr.on("data", (buffer) => this.options.log(`[err] ${buffer.toString().trim()}`));
-      owned.completion.then((result) => {
-        this.options.log(`chassis exited code=${result.code} signal=${result.signal}`);
+      owned.child.stderr.on("data", (buf) => this.options.log(`[err] ${buf.toString().trim()}`));
+      owned.completion.then((res) => {
+        this.options.log(`chassis exited code=${res.code} signal=${res.signal}`);
         if (this.current !== record) return;
         this.current = null;
         if (!owned.stopping && !this.shuttingDown) {
@@ -240,11 +201,8 @@ class BackendRuntime {
           this._state({ ok: false, phase: "error", detail: "底盘进程已退出，请查看日志", apiBase: "" });
         }
       });
-      const port = await waitForReady(owned, instanceId, {
-        signal, timeoutMs: this.options.readyTimeoutMs, log: this.options.log,
-      });
-      // Continue streaming ordinary backend output after the one-time handshake.
-      owned.child.stdout.on("data", (buffer) => this.options.log(`[out] ${buffer.toString().trim()}`));
+      const port = await waitForReady(owned, instanceId, { signal, timeoutMs: this.options.readyTimeoutMs, log: this.options.log });
+      owned.child.stdout.on("data", (buf) => this.options.log(`[out] ${buf.toString().trim()}`));
       await waitForHealth(port, token, instanceId, signal, this.options);
       if (signal.aborted) throw abortError(signal);
       if (owned.exited || this.current !== record) throw new Error("底盘在就绪前退出");
@@ -253,12 +211,7 @@ class BackendRuntime {
       return this.state;
     } catch (error) {
       if (record && this.current === record) await this._stopCurrent();
-      this._state({
-        ok: false,
-        phase: this.shuttingDown ? "stopping" : "error",
-        detail: String(error.message || error),
-        apiBase: "",
-      });
+      this._state({ ok: false, phase: this.shuttingDown ? "stopping" : "error", detail: String(error.message || error), apiBase: "" });
       throw error;
     } finally {
       if (this.startController === controller) this.startController = null;

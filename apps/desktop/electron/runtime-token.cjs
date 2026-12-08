@@ -9,9 +9,7 @@ function ensureInstallationToken(home, { fileSystem = fs, randomBytes = crypto.r
   let existing = "";
   try {
     const stat = fileSystem.lstatSync(tokenPath);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      throw new Error("MOSS token 必须是普通文件");
-    }
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("MOSS token 必须是普通文件");
     existing = fileSystem.readFileSync(tokenPath, "utf8").trim();
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
@@ -20,7 +18,6 @@ function ensureInstallationToken(home, { fileSystem = fs, randomBytes = crypto.r
     fileSystem.chmodSync(tokenPath, 0o600);
     return existing;
   }
-
   const token = randomBytes(32).toString("hex");
   const temporary = path.join(home, `.token-${randomBytes(16).toString("hex")}.tmp`);
   let fd;
