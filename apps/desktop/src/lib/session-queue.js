@@ -3,9 +3,10 @@ const makeId = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.
 const errorText = (error) => error?.message || String(error);
 const runStatus = (data) => data?.status || data?.run?.status;
 
-const emptySession = (draft = false) => ({
+const emptySession = (draft = false, extra = {}) => ({
   draft, loaded: draft, messages: [], busy: false, stopping: false, deleting: false,
   status: "", error: "", thinking: "", liveTools: [], approvals: [], runId: "",
+  workingDir: "", permissionMode: "", ...extra,
 });
 
 const appendStopped = (messages, assistantId) =>
@@ -25,16 +26,20 @@ function toolPreview(event) {
   return String(args?.command || args?.path || args?.url || args?.query || args?.content || JSON.stringify(args) || "").slice(0, 240);
 }
 
-// Owns execution and per-session UI state. Only this scheduler starts chat requests.
-export function createSessionQueue({ getClient, onSessionCreated, onSettled, cancelFallbackMs = 3000, maxPending = 8 }) {
+// Owns execution and per-session UI state. Supports configurable concurrency
+// (default 1 for strict serial compatibility; App passes 4 for true parallel sessions).
+export function createSessionQueue({
+  getClient, onSessionCreated, onSettled, onCompleted,
+  cancelFallbackMs = 3000, maxPending = 8, maxConcurrent = 1,
+}) {
   const sessions = new Map();
   const aliases = new Map();
   const loading = new Map();
+  const activeRuns = new Map(); // sessionId -> ctx
   const unconfirmedStops = new Map();
   const listeners = new Set();
   let activeSessionId = "";
   let pending = [];
-  let current = null;
   let snapshot;
   let scheduled = false;
 
@@ -45,7 +50,9 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     for (const task of pending) counts.set(task.sessionId, (counts.get(task.sessionId) || 0) + 1);
     snapshot = {
       activeSessionId,
-      busy: Boolean(current),
+      busy: activeRuns.size > 0,
+      activeCount: activeRuns.size,
+      maxConcurrent,
       pending: pending.map(({ sessionId, provider, prompt, requestId, regenerate }) => ({ sessionId, provider, prompt, requestId, regenerate })),
       sessions: Object.fromEntries([...sessions].map(([id, s]) => [id, { ...s, pendingCount: counts.get(id) || 0 }])),
     };
@@ -60,9 +67,9 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     publish();
   }
 
-  function createDraft() {
+  function createDraft(extra = {}) {
     const id = `draft-${makeId()}`;
-    sessions.set(id, emptySession(true));
+    sessions.set(id, emptySession(true, extra));
     activeSessionId = id;
     publish();
     return id;
@@ -85,7 +92,16 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
         const data = await api.getSession(id);
         const state = sessions.get(id);
         if (state && !state.deleting && !state.loaded) {
-          patch(id, { loaded: true, messages: (data.messages || []).map((m) => ({ ...m, tools: Array.isArray(m.tools) ? m.tools : [] })) });
+          patch(id, {
+            loaded: true,
+            workingDir: data.session?.workingDir ?? data.session?.working_dir ?? state.workingDir,
+            permissionMode: data.session?.permissionMode ?? data.session?.permission_mode ?? state.permissionMode,
+            messages: (data.messages || []).map((m) => ({
+              ...m,
+              tools: Array.isArray(m.tools) ? m.tools : [],
+              attachments: Array.isArray(m.attachments) ? m.attachments : [],
+            })),
+          });
         }
       } finally {
         loading.delete(id);
@@ -113,8 +129,13 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     aliases.set(oldId, id);
     sessions.set(id, { ...sessions.get(oldId), draft: false, loaded: true });
     sessions.delete(oldId);
+    if (activeRuns.has(oldId)) {
+      const ctx = activeRuns.get(oldId);
+      activeRuns.delete(oldId);
+      ctx.task.sessionId = id;
+      activeRuns.set(id, ctx);
+    }
     for (const task of pending) if (task.sessionId === oldId) task.sessionId = id;
-    if (current?.task.sessionId === oldId) current.task.sessionId = id;
     if (activeSessionId === oldId) activeSessionId = id;
     publish();
     onSessionCreated?.(session);
@@ -126,23 +147,40 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      if (!current && pending.length) void execute(pending.shift());
+      while (activeRuns.size < maxConcurrent && pending.length) {
+        const idx = pending.findIndex((t) => !activeRuns.has(resolveId(t.sessionId)));
+        if (idx < 0) break;
+        const [task] = pending.splice(idx, 1);
+        task.sessionId = resolveId(task.sessionId);
+        void execute(task);
+      }
     });
   }
 
-  function enqueue({ sessionId = activeSessionId, provider = "default", prompt = "", regenerate = false, requestId = makeId() }) {
+  function enqueue({
+    sessionId = activeSessionId, provider = "default", prompt = "", regenerate = false,
+    requestId = makeId(), workingDir, permissionMode, attachments,
+  }) {
     sessionId = resolveId(sessionId);
     const state = sessions.get(sessionId);
     if (!state || state.deleting) throw new Error("会话已删除或正在删除");
     if (state.stopping) throw new Error("正在停止，请等待任务回收");
     if (unconfirmedStops.has(sessionId)) throw new Error("上次停止尚未确认，请先重试停止");
-    if (!prompt.trim() && !regenerate) throw new Error("消息不能为空");
-    if (regenerate && (current || pending.length)) throw new Error("生成中，请先停止再重新生成");
+    if (!prompt.trim() && !regenerate && !(attachments?.length)) throw new Error("消息不能为空");
+    const sessionPending = pending.filter((t) => t.sessionId === sessionId).length;
+    if (regenerate && (activeRuns.has(sessionId) || sessionPending > 0 || (maxConcurrent === 1 && (activeRuns.size > 0 || pending.length > 0)))) {
+      throw new Error("生成中，请先停止再重新生成");
+    }
     if (regenerate && state.draft) throw new Error("没有可重新生成的会话");
     if (pending.length >= maxPending) throw new Error("排队已满（最多 8 条），请稍后再发");
     let finish;
     const done = new Promise((resolve) => { finish = resolve; });
-    pending.push({ sessionId, provider, prompt: prompt.trim(), requestId, regenerate, finish });
+    pending.push({
+      sessionId, provider, prompt: prompt.trim(), requestId, regenerate, finish,
+      workingDir: workingDir ?? state.workingDir,
+      permissionMode: permissionMode ?? state.permissionMode,
+      attachments: attachments || [],
+    });
     patch(sessionId, { error: "" });
     schedule();
     return { requestId, done };
@@ -191,7 +229,7 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
   function stopSession(id = activeSessionId) {
     id = resolveId(id);
     const removed = clearPending(id);
-    const ctx = current?.task.sessionId === id ? current : null;
+    const ctx = activeRuns.get(id) || null;
     if (!ctx) {
       const previous = unconfirmedStops.get(id);
       if (previous) return retryStop(previous);
@@ -203,6 +241,22 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     if (ctx.runId) cancelRun(ctx);
     else if (ctx.streamStarted) abortLater(ctx);
     return ctx.done;
+  }
+
+  async function steerSession(id = activeSessionId, text = "") {
+    id = resolveId(id);
+    const cleaned = String(text || "").trim();
+    const ctx = activeRuns.get(id);
+    if (!ctx || !ctx.runId || ctx.stopRequested || !cleaned) return false;
+    await ctx.api.steerRun(ctx.runId, cleaned);
+    const state = sessions.get(id);
+    if (state) {
+      patch(id, {
+        status: "已发送插话补充…",
+        messages: [...state.messages, { id: `steer-${makeId()}`, role: "user", content: `（实时补充）${cleaned}`, tools: [], attachments: [] }],
+      });
+    }
+    return true;
   }
 
   function retryStop(ctx) {
@@ -232,9 +286,9 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     if (ctx.runId && id && ctx.runId !== id) throw new Error("底盘返回了不同的任务 ID，任务已中断");
     if (id) {
       ctx.runId = id;
-      if (current === ctx) patch(ctx.task.sessionId, { runId: id });
+      if (activeRuns.get(ctx.task.sessionId) === ctx) patch(ctx.task.sessionId, { runId: id });
       if (ctx.stopRequested) {
-        if (current !== ctx && unconfirmedStops.get(ctx.task.sessionId) === ctx) void retryStop(ctx);
+        if (activeRuns.get(ctx.task.sessionId) !== ctx && unconfirmedStops.get(ctx.task.sessionId) === ctx) void retryStop(ctx);
         else cancelRun(ctx);
       }
     }
@@ -245,7 +299,7 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     if (sid && sid !== ctx.task.sessionId) throw new Error("底盘返回了不同的会话 ID，任务已中断");
     if (event.sessionId && event.sessionId !== ctx.task.sessionId) throw new Error("底盘事件属于其他会话，任务已中断");
     if (event.type === "run") reportRun(ctx, event.meta?.runId || event.runId, sid);
-    if (current !== ctx) return;
+    if (activeRuns.get(ctx.task.sessionId) !== ctx) return;
     if (event.type === "done") ctx.streamStatus = event.meta?.status || event.status;
     if (event.type === "cancelled") ctx.streamStatus = "cancelled";
     const sessionId = ctx.task.sessionId;
@@ -261,7 +315,10 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     } else if (event.type === "text" && assistant) {
       patch(sessionId, { messages: updateAssistant({ content: assistant.content + (event.text || "") }) });
     } else if (event.type === "tool" && assistant) {
-      const tool = { name: event.name || "tool", state: event.text || "running", preview: toolPreview(event) };
+      const tool = {
+        name: event.name || "tool", state: event.text || "running",
+        args: event.args || {}, preview: toolPreview(event), output: event.output || "",
+      };
       const liveTools = [...state.liveTools.filter((t) => !(t.name === tool.name && t.state === "running")), tool];
       patch(sessionId, { liveTools, ...(tool.state === "done" ? { messages: updateAssistant({ tools: [...assistant.tools, tool] }) } : {}) });
     } else if (event.type === "approval" && event.approvalId && (!event.runId || event.runId === ctx.runId)) {
@@ -283,7 +340,7 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
       stopRequested: false, streamStarted: false, streamFinished: false,
       done: new Promise((resolve) => { finish = resolve; }),
     };
-    current = ctx;
+    activeRuns.set(task.sessionId, ctx);
     patch(task.sessionId, { busy: true, stopping: false, status: task.regenerate ? "重新生成…" : "发送中…", thinking: "", liveTools: [], approvals: [], error: "", runId: "" });
     let failure;
     try {
@@ -291,19 +348,25 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
       if (!ctx.api) throw new Error("底盘连接尚未就绪");
       await ensureLoaded(task.sessionId, ctx.api);
       if (!ctx.stopRequested && sessions.get(task.sessionId)?.draft) {
-        migrateSession(task.sessionId, await ctx.api.createSession(task.prompt.slice(0, 28) || "新对话"));
+        const created = await ctx.api.createSession(task.prompt.slice(0, 28) || "新对话", {
+          workingDir: task.workingDir || "",
+          permissionMode: task.permissionMode || "",
+          provider: task.provider || "",
+        });
+        migrateSession(task.sessionId, created);
       }
       if (!ctx.stopRequested) {
         const messages = [...sessions.get(task.sessionId).messages];
         if (task.regenerate) while (messages.at(-1)?.role === "assistant") messages.pop();
-        else messages.push({ id: `user-${task.requestId}`, role: "user", content: task.prompt });
+        else messages.push({ id: `user-${task.requestId}`, role: "user", content: task.prompt || "（发送了附件）", attachments: task.attachments || [] });
         ctx.assistantId = `assistant-${task.requestId}`;
-        messages.push({ id: ctx.assistantId, role: "assistant", content: "", thinking: "", tools: [] });
+        messages.push({ id: ctx.assistantId, role: "assistant", content: "", thinking: "", tools: [], attachments: [] });
         patch(task.sessionId, { messages });
         ctx.streamStarted = true;
         await ctx.api.chat({
           sessionId: task.sessionId, provider: task.provider, prompt: task.prompt, regenerate: task.regenerate,
-          requestId: task.requestId, signal: ctx.controller.signal,
+          requestId: task.requestId, workingDir: task.workingDir, permissionMode: task.permissionMode,
+          attachments: task.attachments, signal: ctx.controller.signal,
           onRun: (id, sid) => reportRun(ctx, id, sid),
           onEvent: (event, sid) => applyEvent(ctx, event, sid),
         });
@@ -341,12 +404,16 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
         unconfirmedStops.set(task.sessionId, ctx);
         clearPending(task.sessionId);
       }
-      current = null;
+      if (activeRuns.get(task.sessionId) === ctx) activeRuns.delete(task.sessionId);
       patch(task.sessionId, { busy: false, stopping: false, status: label, error, messages, liveTools: [], approvals: [] });
       const result = { status, sessionId: task.sessionId, requestId: task.requestId, error };
       task.finish(result);
       finish(result);
       schedule();
+      if (status === "completed") {
+        const preview = messages.find((m) => m.id === ctx.assistantId)?.content?.slice(0, 100) || "";
+        Promise.resolve().then(() => onCompleted?.({ sessionId: task.sessionId, active: activeSessionId === task.sessionId, preview })).catch(() => {});
+      }
       Promise.resolve().then(() => onSettled?.(ctx.api)).catch(() => {});
     }
   }
@@ -354,7 +421,7 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
   async function deleteSession(id) {
     id = resolveId(id);
     if (!sessions.has(id)) sessions.set(id, emptySession());
-    const api = current?.task.sessionId === id ? current.api : getClient();
+    const api = activeRuns.get(id)?.api || getClient();
     patch(id, { deleting: true });
     try {
       const stopped = await stopSession(id);
@@ -374,9 +441,9 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
     }
   }
 
-  async function resolveApproval(id, approvalId, approved) {
+  async function resolveApproval(id, approvalId, approved, scope) {
     id = resolveId(id);
-    const ctx = current?.task.sessionId === id ? current : null;
+    const ctx = activeRuns.get(id) || null;
     const state = sessions.get(id);
     const approval = state?.approvals.find((a) => a.approvalId === approvalId);
     if (!ctx || ctx.stopRequested || !approval || approval.resolving) return;
@@ -384,10 +451,10 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
       (sessions.get(id)?.approvals || []).map((a) => (a.approvalId === approvalId ? { ...a, resolving } : a));
     patch(id, { approvals: setResolving(true), error: "" });
     try {
-      await ctx.api.resolveApproval(approval.runId, approvalId, approved);
+      await (scope ? ctx.api.resolveApproval(approval.runId, approvalId, approved, scope) : ctx.api.resolveApproval(approval.runId, approvalId, approved));
       patch(id, { approvals: (sessions.get(id)?.approvals || []).filter((a) => a.approvalId !== approvalId) });
     } catch (error) {
-      if (current !== ctx || ctx.stopRequested) return;
+      if (activeRuns.get(id) !== ctx || ctx.stopRequested) return;
       patch(id, { error: errorText(error), approvals: setResolving(false) });
     }
   }
@@ -396,7 +463,8 @@ export function createSessionQueue({ getClient, onSessionCreated, onSettled, can
   return {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     getSnapshot: () => snapshot,
-    createDraft, openSession, selectSession, enqueue, clearPending, stopSession, deleteSession, resolveApproval,
+    createDraft, openSession, selectSession, enqueue, clearPending, stopSession, steerSession, deleteSession, resolveApproval,
+    setSessionMeta: (id, meta) => patch(id, meta),
     setError: (id, error) => patch(id, { error }),
   };
 }

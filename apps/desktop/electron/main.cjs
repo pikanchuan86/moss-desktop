@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, ipcMain, protocol, net } = require("electron");
+const { app, BrowserWindow, shell, ipcMain, protocol, net, dialog, Tray, Menu, globalShortcut, Notification, nativeImage } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
@@ -26,6 +26,7 @@ const soulPath = () => path.join(repoRoot(), "assets/moss/SOUL.md");
 const runtimeVenvPython = () => path.join(home, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 
 let mainWindow = null;
+let tray = null;
 let chassisToken = "";
 let runtime;
 let isQuitting = false;
@@ -141,9 +142,49 @@ async function ensureRuntimeVenv(signal, setState) {
   return venvPy;
 }
 
+function showMainWindow(ui) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!isQuitting) createWindow(ui);
+    return;
+  }
+  if (mainWindow.isMinimized?.()) mainWindow.restore?.();
+  mainWindow.show?.();
+  mainWindow.focus?.();
+}
+
+function toggleMainWindow(ui) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible?.() && mainWindow.isFocused?.()) {
+    mainWindow.hide?.();
+  } else {
+    showMainWindow(ui);
+  }
+}
+
+function setupTrayAndShortcuts(ui) {
+  try {
+    if (Tray && Menu && nativeImage && !tray) {
+      const iconPath = path.join(repoRoot(), "assets/moss/icon-1024.png");
+      const img = fs.existsSync?.(iconPath) ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }) : nativeImage.createEmpty();
+      tray = new Tray(img);
+      tray.setTitle?.("MOSS");
+      tray.setToolTip?.("莫丝 · 桌面数字员工 (⌘⇧M)");
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: "打开 / 隐藏莫丝 (⌘⇧M)", click: () => toggleMainWindow(ui) },
+        { label: "重启底盘", click: () => { void runtime.restart().catch((e) => appendLog(`tray restart failed: ${e.message}`)); } },
+        { type: "separator" },
+        { label: "退出莫丝", click: () => app.quit() },
+      ]));
+      tray.on?.("click", () => toggleMainWindow(ui));
+    }
+  } catch (e) { appendLog(`tray setup skipped: ${e.message}`); }
+  try {
+    globalShortcut?.register?.("CommandOrControl+Shift+M", () => toggleMainWindow(ui));
+  } catch (e) { appendLog(`shortcut register skipped: ${e.message}`); }
+}
+
 function createWindow(ui) {
   const window = new BrowserWindow({
-    width: 1180, height: 760, minWidth: 880, minHeight: 560,
+    width: 1320, height: 840, minWidth: 940, minHeight: 600,
     titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 }, backgroundColor: "#ffffff", show: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -191,18 +232,24 @@ function runApp() {
     try { await runtime.restart(); return { ok: true, chassis: chassisState }; }
     catch (error) { return { ok: false, error: safeText(error.message || error), chassis: chassisState }; }
   }));
+  ipcMain.handle("moss:pick-directory", trusted(async () => {
+    if (!dialog?.showOpenDialog) return "";
+    const res = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory", "createDirectory"] });
+    return res.canceled ? "" : (res.filePaths?.[0] || "");
+  }));
+  ipcMain.handle("moss:notify", trusted(({ title = "莫丝", body = "" } = {}) => {
+    if (!Notification?.isSupported?.()) return false;
+    const note = new Notification({ title: String(title).slice(0, 80), body: String(body).slice(0, 200) });
+    note.on?.("click", () => showMainWindow(ui));
+    note.show();
+    return true;
+  }));
 
-  app.on("second-instance", () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      if (app.isReady() && !isQuitting) createWindow(ui);
-    } else {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
-  });
+  app.on("second-instance", () => showMainWindow(ui));
   app.whenReady().then(() => {
     protocol.handle("moss", createProtocolHandler(path.join(__dirname, "../dist"), net.fetch.bind(net)));
     createWindow(ui);
+    setupTrayAndShortcuts(ui);
     void runtime.start().catch((e) => appendLog(`start failed: ${e.message || e}`));
     app.on("activate", () => { if (!isQuitting && BrowserWindow.getAllWindows().length === 0) createWindow(ui); });
   }).catch((e) => { appendLog(`application startup failed: ${e.message || e}`); app.quit(); });
@@ -213,6 +260,7 @@ function runApp() {
     event.preventDefault();
     if (quitTask) return;
     isQuitting = true;
+    try { globalShortcut?.unregisterAll?.(); } catch (_) {}
     quitTask = runtime.stop().then(stopPreparationProcesses).then(() => {
       mayQuit = true;
       app.quit();

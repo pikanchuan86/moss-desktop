@@ -99,27 +99,73 @@ export function createClient(config) {
       clearTimeout(timer);
     }
   }
-  const post = (path, body = {}) => json(path, { method: "POST", body: JSON.stringify(body) });
+  const sendJson = (method, path, body = {}) => json(path, { method, body: JSON.stringify(body) });
+  const post = (path, body = {}) => sendJson("POST", path, body);
+  const patch = (path, body = {}) => sendJson("PATCH", path, body);
+  const put = (path, body = {}) => sendJson("PUT", path, body);
+  const del = (path) => json(path, { method: "DELETE" });
 
   return {
     health: () => json("/health"),
-    listSessions: () => json("/sessions"),
-    createSession: (title = "新对话") => post("/sessions", { title }),
+    listSessions: ({ q = "", includeArchived = false } = {}) => {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (includeArchived) params.set("include_archived", "true");
+      const qs = params.toString();
+      return json(`/sessions${qs ? `?${qs}` : ""}`);
+    },
+    createSession: (title = "新对话", extra = {}) =>
+      post("/sessions", typeof title === "object" ? title : { title, ...extra }),
     getSession: (id) => json(`/sessions/${esc(id)}`),
-    deleteSession: (id) => json(`/sessions/${esc(id)}`, { method: "DELETE" }),
+    updateSession: (id, data) => patch(`/sessions/${esc(id)}`, data),
+    deleteSession: (id) => del(`/sessions/${esc(id)}`),
     getRun: (id) => json(`/runs/${esc(id)}`),
     cancelRun: (id) => post(`/runs/${esc(id)}/cancel`),
-    resolveApproval: (runId, approvalId, approved) => post(`/runs/${esc(runId)}/approvals/${esc(approvalId)}`, { approved: Boolean(approved) }),
+    steerRun: (id, text) => post(`/runs/${esc(id)}/steer`, { text }),
+    resolveApproval: (runId, approvalId, approved, scope) =>
+      post(`/runs/${esc(runId)}/approvals/${esc(approvalId)}`, scope ? { approved: Boolean(approved), scope } : { approved: Boolean(approved) }),
+    listMemory: ({ q = "", kind = "" } = {}) => {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (kind) params.set("kind", kind);
+      const qs = params.toString();
+      return json(`/memory${qs ? `?${qs}` : ""}`);
+    },
+    createMemory: (content, kind = "note") => post("/memory", { content, kind }),
+    updateMemory: (id, data) => patch(`/memory/${esc(id)}`, data),
+    deleteMemory: (id) => del(`/memory/${esc(id)}`),
+    getSettings: () => json("/settings"),
+    saveSettings: (data) => put("/settings", data),
+    upsertProvider: (data) => post("/settings/providers", data),
+    deleteProvider: (id) => del(`/settings/providers/${esc(id)}`),
+    getSoul: () => json("/soul"),
+    saveSoul: (content) => put("/soul", { content }),
+    listSkills: (workingDir = "") => json(`/skills${workingDir ? `?working_dir=${esc(workingDir)}` : ""}`),
+    listMcp: () => json("/mcp"),
+    upsertMcp: (data) => post("/mcp", data),
+    deleteMcp: (name) => del(`/mcp/${esc(name)}`),
+    workspaceTree: (path) => json(`/workspace/tree?path=${esc(path)}`),
+    workspaceFile: (path) => json(`/workspace/file?path=${esc(path)}`),
+    workspaceDiff: (path) => json(`/workspace/diff?path=${esc(path)}`),
+    listSchedules: () => json("/schedules"),
+    createSchedule: (data) => post("/schedules", data),
+    updateSchedule: (id, data) => patch(`/schedules/${esc(id)}`, data),
+    deleteSchedule: (id) => del(`/schedules/${esc(id)}`),
+    runSchedule: (id) => post(`/schedules/${esc(id)}/run`),
+    listInbox: () => json("/inbox"),
+    markInbox: (id, unread = false) => patch(`/inbox/${esc(id)}`, { unread }),
+    deleteInbox: (id) => del(`/inbox/${esc(id)}`),
     codexAccount: () => json("/codex/account"),
     codexLogin: () => post("/codex/login"),
-    async chat({ sessionId, prompt, provider = "default", regenerate = false, requestId, onEvent, onRun, signal }) {
-      const res = await fetch(`${apiBase}/chat`, {
-        method: "POST", headers, signal,
-        body: JSON.stringify({
-          sessionId, metadata: { requestId }, lang: "zh", regenerate: Boolean(regenerate),
-          model: { provider }, messages: prompt ? [{ role: "user", content: prompt }] : [],
-        }),
-      });
+    async chat({ sessionId, prompt, provider = "default", regenerate = false, requestId, workingDir, permissionMode, attachments, onEvent, onRun, signal }) {
+      const payload = {
+        sessionId, metadata: { requestId }, lang: "zh", regenerate: Boolean(regenerate),
+        model: { provider }, messages: prompt ? [{ role: "user", content: prompt }] : [],
+      };
+      if (workingDir) payload.workingDir = workingDir;
+      if (permissionMode) payload.permissionMode = permissionMode;
+      if (attachments?.length) payload.attachments = attachments;
+      const res = await fetch(`${apiBase}/chat`, { method: "POST", headers, signal, body: JSON.stringify(payload) });
       if (!res.ok) throw new Error((await res.text()) || res.statusText);
       return readNdjson(res, { onEvent, onRun, sessionId });
     },

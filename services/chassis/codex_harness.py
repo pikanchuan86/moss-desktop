@@ -1,4 +1,4 @@
-"""MOSS ↔ 官方 Codex App Server 适配器。"""
+"""MOSS ↔ 官方 Codex App Server 适配器（支持按会话工作目录与外部 MCP 注入）。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import promptkit
+from extensions import list_mcp_servers, resolve_slash_skill
 from providers import ProviderError
 from settings import CODEX_MODEL, CODEX_WORKSPACE
 from store import delete_harness_thread, get_harness_thread, list_messages, upsert_harness_thread
@@ -42,14 +43,16 @@ async def _codex():
         from openai_codex import AsyncCodex, CodexConfig
 
         mcp_entry = Path(__file__).with_name("moss_mcp.py")
-        config = CodexConfig(
-            config_overrides=(
-                f"mcp_servers.moss.command={json.dumps(sys.executable)}",
-                f"mcp_servers.moss.args={json.dumps([str(mcp_entry)])}",
-            ),
-            client_name="moss_desktop",
-            client_title="MOSS Desktop",
-        )
+        overrides = [
+            f"mcp_servers.moss.command={json.dumps(sys.executable)}",
+            f"mcp_servers.moss.args={json.dumps([str(mcp_entry)])}",
+        ]
+        for name, spec in list_mcp_servers().items():
+            if isinstance(spec, dict) and spec.get("enabled", True) and spec.get("command"):
+                overrides.append(f"mcp_servers.{name}.command={json.dumps(spec['command'])}")
+                if spec.get("args"):
+                    overrides.append(f"mcp_servers.{name}.args={json.dumps(spec['args'])}")
+        config = CodexConfig(config_overrides=tuple(overrides), client_name="moss_desktop", client_title="MOSS Desktop")
         candidate = AsyncCodex(config=config)
         try:
             await candidate.account()
@@ -117,12 +120,13 @@ def _history_context(session_id: str, current_text: str) -> str:
     )
 
 
-async def _thread_for(client, session_id: str, *, reset: bool):
+async def _thread_for(client, session_id: str, *, reset: bool, working_dir: str = "", query: str = "", active_skill: dict | None = None):
     from openai_codex import ApprovalMode, Sandbox
 
     if reset:
         delete_harness_thread(session_id, PROVIDER_KEY)
-    common = dict(approval_mode=ApprovalMode.auto_review, cwd=str(CODEX_WORKSPACE), model=CODEX_MODEL or None, sandbox=Sandbox.workspace_write)
+    cwd = working_dir if (working_dir and Path(working_dir).expanduser().is_dir()) else str(CODEX_WORKSPACE)
+    common = dict(approval_mode=ApprovalMode.auto_review, cwd=cwd, model=CODEX_MODEL or None, sandbox=Sandbox.workspace_write)
     if thread_id := get_harness_thread(session_id, PROVIDER_KEY):
         try:
             return await client.thread_resume(thread_id, **common), False
@@ -132,7 +136,7 @@ async def _thread_for(client, session_id: str, *, reset: bool):
     thread = await client.thread_start(
         **common,
         developer_instructions=(
-            promptkit.system_prompt()
+            promptkit.system_prompt(query=query, working_dir=cwd, active_skill=active_skill)
             + "\n\n【Codex 执行底座】\n使用 Codex 自带 shell/文件/搜索工具。长期记忆与 macOS 打开/"
             "截图操作使用 moss MCP 工具；不要调用并不存在的旧 loop 工具。"
         ),
@@ -150,44 +154,47 @@ def _item_payload(payload: Any) -> Any:
 def _tool_event(item: Any, state: str) -> dict[str, Any] | None:
     kind = str(getattr(item, "type", "") or "")
     if kind == "commandExecution":
-        name, args, preview = "shell", {"command": str(getattr(item, "command", "") or ""), "cwd": str(getattr(item, "cwd", "") or "")}, str(getattr(item, "aggregated_output", "") or "")[-240:]
+        out = str(getattr(item, "aggregated_output", "") or "")
+        name, args, preview, output = "shell", {"command": str(getattr(item, "command", "") or ""), "cwd": str(getattr(item, "cwd", "") or "")}, out[-240:], out[-6000:]
     elif kind == "fileChange":
         n = len(getattr(item, "changes", None) or [])
-        name, args, preview = "file_change", {"files": n}, (f"已处理 {n} 个文件变更" if state == "done" else "")
+        name, args, preview, output = "file_change", {"files": n}, (f"已处理 {n} 个文件变更" if state == "done" else ""), ""
     elif kind == "mcpToolCall":
         result = getattr(item, "result", None)
         if result is not None and hasattr(result, "model_dump"):
             result = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        preview = str(getattr(getattr(item, "error", None), "message", "") or "")
-        if not preview and result is not None:
-            preview = json.dumps(result, ensure_ascii=False, default=str)
+        out = str(getattr(getattr(item, "error", None), "message", "") or "")
+        if not out and result is not None:
+            out = json.dumps(result, ensure_ascii=False, default=str)
         name = f"{getattr(item, 'server', None) or 'mcp'}/{getattr(item, 'tool', None) or 'tool'}"
-        args, preview = getattr(item, "arguments", None) or {}, preview[:240]
+        args, preview, output = getattr(item, "arguments", None) or {}, out[:240], out[:6000]
     elif kind == "dynamicToolCall":
-        name, args, preview = str(getattr(item, "tool", "") or "tool"), getattr(item, "arguments", None) or {}, ""
+        name, args, preview, output = str(getattr(item, "tool", "") or "tool"), getattr(item, "arguments", None) or {}, "", ""
     elif kind == "webSearch":
-        name, args, preview = "web_search", {"query": str(getattr(item, "query", "") or "")}, ""
+        name, args, preview, output = "web_search", {"query": str(getattr(item, "query", "") or "")}, "", ""
     else:
         return None
-    return {"type": "tool", "name": name, "text": state, "args": args, "preview": preview}
+    return {"type": "tool", "name": name, "text": state, "args": args, "preview": preview, "output": output}
 
 
 async def run_codex(envelope: dict, emit) -> None:
     session_id = str(envelope.get("sessionId") or "")
     request_id = str((envelope.get("metadata") or {}).get("requestId") or "")
+    working_dir = str(envelope.get("workingDir") or "")
     raw_messages = envelope.get("messages") if isinstance(envelope.get("messages"), list) else []
     user_text = next((str(m.get("content") or "").strip() for m in reversed(raw_messages) if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()), "")
     if not session_id or not user_text:
         raise ProviderError("Codex 缺少 sessionId 或用户消息。")
 
+    active_skill, clean_text = resolve_slash_skill(user_text, working_dir)
     await emit({"type": "run", "text": "started", "meta": {"requestId": request_id}})
-    await emit({"type": "status", "text": "Codex 正在理解任务…"})
+    await emit({"type": "status", "text": f"Codex 底座执行中（/{active_skill['name']}）…" if active_skill else "Codex 正在理解任务…"})
     client = await _codex()
     reset = bool((envelope.get("context") or {}).get("regenerate"))
 
     async with _session_lock(session_id):
-        thread, created = await _thread_for(client, session_id, reset=reset)
-        prompt = _history_context(session_id, user_text) if created else user_text
+        thread, created = await _thread_for(client, session_id, reset=reset, working_dir=working_dir, query=clean_text, active_skill=active_skill)
+        prompt = _history_context(session_id, clean_text) if created else clean_text
         start_turn = asyncio.create_task(thread.turn(prompt))
         turn, pump = None, None
 

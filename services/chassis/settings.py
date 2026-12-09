@@ -48,8 +48,8 @@ DB_PATH = DATA_DIR / "moss.db"
 RUN_LOG_PATH = Path(os.environ.get("MOSS_RUN_LOG", MOSS_HOME / "logs/runs.jsonl")).expanduser()
 EVENT_LOG_PATH = Path(os.environ.get("MOSS_EVENT_LOG", MOSS_HOME / "logs/events.jsonl")).expanduser()
 
-MAX_SECONDS = max(45, int(os.environ.get("MOSS_MAX_SECONDS", "150")))
-MAX_TOOL_ROUNDS = int(os.environ.get("MOSS_MAX_TOOL_ROUNDS", "16"))
+MAX_SECONDS = max(45, int(os.environ.get("MOSS_MAX_SECONDS", "300")))
+MAX_TOOL_ROUNDS = int(os.environ.get("MOSS_MAX_TOOL_ROUNDS", "28"))
 TOOL_TIMEOUT = int(os.environ.get("MOSS_TOOL_TIMEOUT", "120"))
 MAX_CONCURRENT_RUNS = int(os.environ.get("MOSS_MAX_RUNS", "4"))
 PROXY_URL = _first_env("MOSS_PROXY_URL", "CHASSIS_PROXY_URL")
@@ -59,7 +59,7 @@ CODEX_WORKSPACE.mkdir(parents=True, exist_ok=True)
 CODEX_MODEL = os.environ.get("MOSS_CODEX_MODEL", "gpt-5.6-sol").strip()
 
 LOOP_PROVIDERS = {
-    p.strip() for p in os.environ.get("MOSS_LOOP_PROVIDERS", "default,flagship,codex-harness,advanced,fast,kimi-coding").split(",")
+    p.strip() for p in os.environ.get("MOSS_LOOP_PROVIDERS", "auto,default,flagship,codex-harness,advanced,fast,kimi-coding").split(",")
     if p.strip()
 }
 
@@ -73,6 +73,7 @@ _FAST = {
     "max_tokens": 8192, "auth": "env-kimi", "extra": {"reasoning_effort": "max"},
 }
 PROVIDERS = {
+    "auto": {"label": "智能路由", "style": "auto", "model": "smart-router", "auth": "auto"},
     "codex-harness": {"label": "Codex 实验底座", "style": "codex-app-server", "model": CODEX_MODEL, "auth": "codex-managed"},
     "default": _FLAGSHIP,
     "flagship": dict(_FLAGSHIP),

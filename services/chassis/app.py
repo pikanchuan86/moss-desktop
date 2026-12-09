@@ -1,4 +1,4 @@
-"""莫丝桌面底盘:编排层 + 薄 loop + SQLite 状态。"""
+"""莫丝桌面底盘:编排层 + 极智薄 loop + Codex 底座 + 记忆/技能/工作区/值班调度。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import socket
 import time
 import uuid
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
@@ -17,18 +18,24 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth_store import describe_auth_readiness
 from codex_harness import account_state as codex_account_state, close_codex, codex_runtime_available, run_codex, start_chatgpt_login
+from config_store import delete_custom_provider, load_config, public_config, read_soul_text, save_config, save_soul_text, upsert_custom_provider
+from desktop_control import ControlError
+from extensions import delete_mcp_server, discover_skills, list_mcp_servers, upsert_mcp_server, workspace_git_diff, workspace_read_file, workspace_tree
 from loop import run_loop
 from process_control import shutdown_processes
-from providers import ProviderError, provider_ready
-from run_control import CURRENT_RUN, RunControl
+from providers import ProviderError, all_providers, provider_ready
+from run_control import CURRENT_RUN, RunControl, clear_session_allows
+from scheduler import compute_next_run, execute_schedule, start_scheduler, stop_scheduler
 from settings import (
     ALLOWED_ORIGINS, INSTANCE_ID, LOOP_PROVIDERS, MAX_CONCURRENT_RUNS, MAX_SECONDS,
-    PORT, PROVIDERS, PUBLIC_ENGINE_ERROR, PUBLIC_TIMEOUT_ERROR, TOKEN,
+    PORT, PUBLIC_ENGINE_ERROR, PUBLIC_TIMEOUT_ERROR, TOKEN,
 )
 from store import (
-    add_message, create_run, create_session, delete_session, finish_run, get_run, get_session,
-    init_db, list_memory, list_messages, list_sessions, pop_trailing_assistants,
-    purge_empty_sessions, rename_session, session_message_counts, upsert_memory,
+    add_message, create_run, create_schedule, create_session, delete_inbox_item, delete_memory,
+    delete_schedule, delete_session, finish_run, get_run, get_session, init_db, list_inbox,
+    list_memory, list_messages, list_schedules, list_sessions, mark_inbox_read,
+    pop_trailing_assistants, purge_empty_sessions, session_message_counts, update_memory,
+    update_schedule, update_session, upsert_memory,
 )
 
 app = FastAPI(title="Moss Desktop Chassis", docs_url=None, redoc_url=None, openapi_url=None)
@@ -36,7 +43,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
     expose_headers=["X-Moss-Session-Id", "X-Moss-Run-Id"],
 )
@@ -73,13 +80,40 @@ RUN_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
 ACTIVE_RUNS: dict[str, RunControl] = {}
 
 
+async def _run_scheduled_job(sched: dict, session_id: str) -> tuple[str, str]:
+    prompt = str(sched.get("prompt") or "").strip()
+    provider_key = str(sched.get("provider") or "auto")
+    working_dir = str(sched.get("working_dir") or "")
+    add_message(session_id, "user", prompt)
+    providers = all_providers()
+    cfg = providers.get(provider_key) or providers["default"]
+    run_id = create_run(session_id, provider_key, cfg["model"])
+    envelope = {
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "moss-desktop-0.2"},
+        "sessionId": session_id, "workingDir": working_dir, "permissionMode": "balanced",
+        "intent": "normal", "lang": "zh", "model": {"model": cfg["model"], "provider": provider_key},
+        "messages": [{"role": "user", "content": prompt}], "context": {"scheduled": True},
+    }
+    text_out: list[str] = []
+    async for raw in run_ndjson(envelope, session_id, run_id):
+        with suppress(Exception):
+            ev = json.loads(raw)
+            if ev.get("type") == "text":
+                text_out.append(str(ev.get("text") or ""))
+    row = get_run(run_id)
+    status = row["status"] if row else "error"
+    return status, "".join(text_out).strip() or (row.get("error") if row else "")
+
+
 @app.on_event("startup")
 async def _startup():
     init_db()
+    start_scheduler(_run_scheduled_job)
 
 
 @app.on_event("shutdown")
 async def _shutdown():
+    await stop_scheduler()
     await asyncio.gather(*(cancel_control(c) for c in list(ACTIVE_RUNS.values())), return_exceptions=True)
     await shutdown_processes()
     await close_codex()
@@ -92,26 +126,30 @@ def authorized(request: Request) -> bool:
 
 @app.get("/health")
 async def health():
+    merged = all_providers()
+    allowed_keys = set(LOOP_PROVIDERS) | set(merged.keys())
     providers = {
         key: {
             "label": cfg.get("label") or key,
             "model": cfg["model"],
             "ready": codex_runtime_available() if cfg.get("style") == "codex-app-server" else provider_ready(cfg),
             "auth": cfg.get("auth") or "",
+            "custom": cfg.get("auth") == "custom-config",
         }
-        for key, cfg in PROVIDERS.items() if key in LOOP_PROVIDERS
+        for key, cfg in merged.items() if key in allowed_keys
     }
+    unread = sum(1 for item in list_inbox(50) if item.get("unread"))
     return {
         "ok": True, "product": "moss", "instanceId": INSTANCE_ID, "engine": "chassis",
-        "loopProviders": sorted(LOOP_PROVIDERS), "maxSeconds": MAX_SECONDS,
-        "providers": providers, "auth": describe_auth_readiness(),
-        "defaults": {"auto": "default", "flagship": "default", "advanced": "advanced", "fast": "fast"},
+        "loopProviders": sorted(allowed_keys), "maxSeconds": MAX_SECONDS, "maxConcurrent": MAX_CONCURRENT_RUNS,
+        "providers": providers, "auth": describe_auth_readiness(), "unreadInbox": unread,
+        "defaults": {"auto": "auto", "flagship": "default", "advanced": "advanced", "fast": "fast"},
     }
 
 
 @app.get("/sessions")
-async def sessions(limit: int = 50):
-    items = list_sessions(limit)
+async def sessions(limit: int = 100, q: str = "", include_archived: bool = False):
+    items = list_sessions(limit, query=q, include_archived=include_archived)
     counts = session_message_counts([s["id"] for s in items])
     for item in items:
         item["messageCount"] = counts.get(item["id"], 0)
@@ -125,8 +163,13 @@ async def sessions_purge_empty():
 
 @app.post("/sessions")
 async def sessions_create(request: Request):
-    body = await request.json()
-    return create_session(str((body or {}).get("title") or "新对话"))
+    body = await request.json() if await request.body() else {}
+    return create_session(
+        str((body or {}).get("title") or "新对话"),
+        working_dir=str((body or {}).get("workingDir") or (body or {}).get("working_dir") or ""),
+        permission_mode=str((body or {}).get("permissionMode") or ""),
+        provider=str((body or {}).get("provider") or ""),
+    )
 
 
 @app.get("/sessions/{session_id}")
@@ -138,8 +181,10 @@ async def sessions_get(session_id: str):
 @app.patch("/sessions/{session_id}")
 async def sessions_patch(session_id: str, request: Request):
     body = await request.json()
-    rename_session(session_id, str((body or {}).get("title") or "新对话"))
-    return {"ok": True}
+    updated = update_session(session_id, **(body if isinstance(body, dict) else {}))
+    if not updated:
+        return _err("not found", 404)
+    return {"ok": True, "session": updated}
 
 
 @app.delete("/sessions/{session_id}")
@@ -147,13 +192,14 @@ async def sessions_delete(session_id: str):
     for control in list(ACTIVE_RUNS.values()):
         if control.session_id == session_id:
             await cancel_control(control)
+    clear_session_allows(session_id)
     delete_session(session_id)
     return {"ok": True}
 
 
 @app.get("/memory")
-async def memory_get(limit: int = 50):
-    return {"memory": list_memory(limit)}
+async def memory_get(limit: int = 100, q: str = "", kind: str = ""):
+    return {"memory": list_memory(limit, query=q, kind=kind)}
 
 
 @app.post("/memory")
@@ -163,6 +209,181 @@ async def memory_post(request: Request):
     if not content:
         return _err("empty content", 400)
     return upsert_memory(content, str((body or {}).get("kind") or "note"))
+
+
+@app.patch("/memory/{memory_id}")
+async def memory_patch(memory_id: str, request: Request):
+    body = await request.json()
+    updated = update_memory(memory_id, content=(body or {}).get("content"), kind=(body or {}).get("kind"))
+    return updated if updated else _err("not found", 404)
+
+
+@app.delete("/memory/{memory_id}")
+async def memory_delete(memory_id: str):
+    return {"ok": True} if delete_memory(memory_id) else _err("not found", 404)
+
+
+@app.get("/settings")
+async def settings_get():
+    return {"settings": public_config()}
+
+
+@app.put("/settings")
+async def settings_put(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        return _err("expected object", 400)
+    return {"settings": public_config(save_config(body))}
+
+
+@app.post("/settings/providers")
+async def settings_provider_upsert(request: Request):
+    body = await request.json()
+    try:
+        return {"settings": upsert_custom_provider(str((body or {}).get("id") or ""), body or {})}
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+
+@app.delete("/settings/providers/{provider_id}")
+async def settings_provider_delete(provider_id: str):
+    return {"settings": delete_custom_provider(provider_id)}
+
+
+@app.get("/soul")
+async def soul_get():
+    text, path = read_soul_text()
+    return {"content": text, "path": path}
+
+
+@app.put("/soul")
+async def soul_put(request: Request):
+    body = await request.json()
+    try:
+        path = save_soul_text(str((body or {}).get("content") or ""))
+        return {"ok": True, "path": path}
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+
+@app.get("/skills")
+async def skills_get(working_dir: str = ""):
+    return {"skills": [{k: s[k] for k in ("name", "description", "source", "path")} for s in discover_skills(working_dir)]}
+
+
+@app.get("/mcp")
+async def mcp_get():
+    return {"servers": list_mcp_servers()}
+
+
+@app.post("/mcp")
+async def mcp_post(request: Request):
+    body = await request.json()
+    try:
+        servers = upsert_mcp_server(str((body or {}).get("name") or ""), body or {})
+        await close_codex()
+        return {"servers": servers}
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+
+@app.delete("/mcp/{name}")
+async def mcp_delete(name: str):
+    servers = delete_mcp_server(name)
+    await close_codex()
+    return {"servers": servers}
+
+
+@app.get("/workspace/tree")
+async def ws_tree(path: str):
+    try:
+        return workspace_tree(path)
+    except ControlError as exc:
+        return _err(str(exc), 400)
+
+
+@app.get("/workspace/file")
+async def ws_file(path: str):
+    try:
+        return workspace_read_file(path)
+    except ControlError as exc:
+        return _err(str(exc), 400)
+
+
+@app.get("/workspace/diff")
+async def ws_diff(path: str):
+    try:
+        return await workspace_git_diff(path)
+    except ControlError as exc:
+        return _err(str(exc), 400)
+
+
+@app.get("/schedules")
+async def schedules_get():
+    return {"schedules": list_schedules()}
+
+
+@app.post("/schedules")
+async def schedules_post(request: Request):
+    body = await request.json()
+    title = str((body or {}).get("title") or "").strip()
+    prompt = str((body or {}).get("prompt") or "").strip()
+    if not title or not prompt:
+        return _err("标题和指令不能为空", 400)
+    interval = int((body or {}).get("intervalMinutes") or (body or {}).get("interval_minutes") or 0)
+    daily = str((body or {}).get("dailyTime") or (body or {}).get("daily_time") or "").strip()
+    nxt = compute_next_run(interval, daily)
+    item = create_schedule(
+        title, prompt,
+        provider=str((body or {}).get("provider") or "auto"),
+        working_dir=str((body or {}).get("workingDir") or (body or {}).get("working_dir") or ""),
+        interval_minutes=interval, daily_time=daily, enabled=bool((body or {}).get("enabled", True)), next_run_at=nxt,
+    )
+    return item
+
+
+@app.patch("/schedules/{schedule_id}")
+async def schedules_patch(schedule_id: str, request: Request):
+    body = await request.json()
+    patch = {}
+    if isinstance(body, dict):
+        for k, dst in (("title", "title"), ("prompt", "prompt"), ("provider", "provider"), ("workingDir", "working_dir"), ("intervalMinutes", "interval_minutes"), ("dailyTime", "daily_time"), ("enabled", "enabled")):
+            if k in body:
+                patch[dst] = body[k]
+    if "interval_minutes" in patch or "daily_time" in patch or patch.get("enabled") is True:
+        patch["next_run_at"] = compute_next_run(int(patch.get("interval_minutes") or 0), str(patch.get("daily_time") or ""))
+    updated = update_schedule(schedule_id, **patch)
+    return updated if updated else _err("not found", 404)
+
+
+@app.delete("/schedules/{schedule_id}")
+async def schedules_delete(schedule_id: str):
+    return {"ok": True} if delete_schedule(schedule_id) else _err("not found", 404)
+
+
+@app.post("/schedules/{schedule_id}/run")
+async def schedules_run(schedule_id: str):
+    try:
+        return await execute_schedule(schedule_id, _run_scheduled_job)
+    except KeyError:
+        return _err("not found", 404)
+
+
+@app.get("/inbox")
+async def inbox_get(limit: int = 80):
+    items = list_inbox(limit)
+    return {"items": items, "unread": sum(1 for x in items if x.get("unread"))}
+
+
+@app.patch("/inbox/{item_id}")
+async def inbox_patch(item_id: str, request: Request):
+    body = await request.json()
+    return {"ok": True} if mark_inbox_read(item_id, unread=bool((body or {}).get("unread", False))) else _err("not found", 404)
+
+
+@app.delete("/inbox/{item_id}")
+async def inbox_delete(item_id: str):
+    return {"ok": True} if delete_inbox_item(item_id) else _err("not found", 404)
 
 
 @app.get("/codex/account")
@@ -209,6 +430,18 @@ async def run_cancel(run_id: str):
     return {"ok": True, "status": row["status"] if row else "cancelled"}
 
 
+@app.post("/runs/{run_id}/steer")
+async def run_steer(run_id: str, request: Request):
+    body = await request.json()
+    text = str((body or {}).get("text") or "").strip()
+    control = ACTIVE_RUNS.get(run_id)
+    if not text:
+        return _err("text required", 400)
+    if not control or not control.push_steer(text):
+        return _err("run not active", 409)
+    return {"ok": True}
+
+
 @app.post("/runs/{run_id}/approvals/{approval_id}")
 async def run_approve(run_id: str, approval_id: str, request: Request):
     try:
@@ -217,8 +450,9 @@ async def run_approve(run_id: str, approval_id: str, request: Request):
         return _err("invalid JSON", 400)
     if not isinstance(body, dict) or not isinstance(body.get("approved"), bool):
         return _err("approved must be boolean", 400)
+    scope = str(body.get("scope") or "once")
     control = ACTIVE_RUNS.get(run_id)
-    if not control or not control.resolve(approval_id, body["approved"]):
+    if not control or not control.resolve(approval_id, body["approved"], scope=scope):
         return _err("approval no longer pending", 409)
     return {"ok": True}
 
@@ -241,14 +475,23 @@ def run_ndjson(envelope: dict, session_id: str, run_id: str):
         elif etype == "thinking":
             thinking_parts.append(str(event.get("text") or ""))
         elif etype == "tool" and str(event.get("text") or "") == "done":
-            tool_parts.append({"name": str(event.get("name") or "tool"), "state": "done", "preview": str(event.get("preview") or "")[:240]})
+            tool_parts.append({
+                "name": str(event.get("name") or "tool"),
+                "state": "done",
+                "args": event.get("args") or {},
+                "preview": str(event.get("preview") or "")[:240],
+                "output": str(event.get("output") or event.get("preview") or "")[:6000],
+            })
         await queue.put(json.dumps(event, ensure_ascii=False) + "\n")
 
     async def emit_safe(event: dict):
         with suppress(Exception):
             await queue.put(json.dumps(event, ensure_ascii=False) + "\n")
 
-    control = RunControl(run_id, session_id, emit)
+    wd_raw = str(envelope.get("workingDir") or "").strip()
+    wd = Path(wd_raw).expanduser().resolve() if wd_raw else None
+    perm = str(envelope.get("permissionMode") or "strict")
+    control = RunControl(run_id, session_id, emit, working_dir=wd, permission_mode=perm)
     ACTIVE_RUNS[run_id] = control
 
     async def worker():
@@ -327,17 +570,24 @@ async def runs(request: Request):
     if not isinstance(body, dict):
         return _err("expected object", 400)
 
+    providers = all_providers()
+    allowed_providers = set(LOOP_PROVIDERS) | set(providers.keys())
     provider_key = str((body.get("model") if isinstance(body.get("model"), dict) else {}).get("provider") or "") or "default"
-    if provider_key not in LOOP_PROVIDERS:
+    if provider_key not in allowed_providers:
         return _err(f"unsupported provider: {provider_key}", 400)
     session_id = str(body.get("sessionId") or "").strip()
-    if session_id and not get_session(session_id):
+    session_obj = get_session(session_id) if session_id else None
+    if session_id and not session_obj:
         return _err("session not found", 404)
     if any(c.session_id == session_id and not c.finished.is_set() for c in ACTIVE_RUNS.values()):
         return _err("session has an active run", 409)
 
+    attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
     regenerate = bool(body.get("regenerate"))
     user_text = _last_user_text(body.get("messages")) or str(body.get("prompt") or "").strip()
+    working_dir = str(body.get("workingDir") or (session_obj or {}).get("working_dir") or "").strip()
+    permission_mode = str(body.get("permissionMode") or (session_obj or {}).get("permission_mode") or load_config().get("permissionMode") or "strict").strip()
+
     if regenerate:
         if not session_id:
             return _err("nothing to regenerate", 400)
@@ -346,18 +596,19 @@ async def runs(request: Request):
             return _err("nothing to regenerate", 400)
         pop_trailing_assistants(session_id)
     else:
-        if not user_text:
+        if not user_text and not attachments:
             return _err("empty messages", 400)
-        session_id = session_id or create_session()["id"]
-        add_message(session_id, "user", user_text)
+        if not session_id:
+            session_obj = create_session(working_dir=working_dir, permission_mode=permission_mode, provider=provider_key)
+            session_id = session_obj["id"]
+        add_message(session_id, "user", user_text or "（发送了附件）", attachments=attachments)
 
-    cfg = PROVIDERS.get(provider_key) or PROVIDERS["default"]
+    cfg = providers.get(provider_key) or providers["default"]
     run_id = create_run(session_id, provider_key, cfg["model"])
     envelope = {
-        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "moss-desktop-0.1"},
-        "sessionId": session_id,
-        "intent": "normal",
-        "lang": str(body.get("lang") or "zh"),
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "moss-desktop-0.2"},
+        "sessionId": session_id, "workingDir": working_dir, "permissionMode": permission_mode,
+        "attachments": attachments, "intent": "normal", "lang": str(body.get("lang") or "zh"),
         "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": user_text}],
         "context": {"regenerate": regenerate},

@@ -1,4 +1,4 @@
-"""薄 agent loop:一次 run 的完整执行。"""
+"""极智薄 agent loop:支持智能路由、技能激活、插话吸收、记忆提炼与长会话压缩。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ import uuid
 import httpx
 
 import promptkit
-from providers import ProviderError, stream_turn
+from config_store import load_config
+from extensions import resolve_slash_skill
+from memory_engine import compact_session_summary, maybe_distill_memory
+from providers import ProviderError, all_providers, choose_smart_provider, stream_turn
+from run_control import CURRENT_RUN
 from runlog import append_run_log
-from settings import MAX_SECONDS, MAX_TOOL_ROUNDS, PROVIDERS, TOOL_TIMEOUT
+from settings import MAX_SECONDS, MAX_TOOL_ROUNDS, TOOL_TIMEOUT
 from tools import ToolError, tools_for_intent
 
 
@@ -25,7 +29,7 @@ async def _heartbeat(emit, last_ref: list[float]) -> None:
         await asyncio.sleep(2)
         if time.monotonic() - last_ref[0] >= 12:
             last_ref[0] = time.monotonic()
-            await emit({"type": "status", "text": "正在整理关键信息…"})
+            await emit({"type": "status", "text": "正在深度推演与验证…"})
 
 
 async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
@@ -33,8 +37,21 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
     deadline = t0 + MAX_SECONDS
     request_id = str((body.get("metadata") or {}).get("requestId") or uuid.uuid4())
     session_id = str(body.get("sessionId") or "")
+    working_dir = str(body.get("workingDir") or "")
+    attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+
+    raw_messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    user_text = next((str(m["content"]).strip() for m in reversed(raw_messages) if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()), "")
+    if not user_text and not attachments:
+        raise ProviderError("empty user message")
+
     provider_key = str((body.get("model") if isinstance(body.get("model"), dict) else {}).get("provider") or "") or "default"
-    cfg = PROVIDERS.get(provider_key) or PROVIDERS["default"]
+    providers = all_providers()
+    route_note = ""
+    if provider_key == "auto":
+        has_images = any(isinstance(a, dict) and a.get("kind") == "image" for a in attachments)
+        provider_key, route_note = choose_smart_provider(user_text, working_dir=working_dir, has_images=has_images)
+    cfg = providers.get(provider_key) or providers["default"]
 
     metrics = {"first_text_ms": None, "tool_calls": 0, "last_status": ""}
     run_log = {"request_id": request_id, "session_id": session_id, "started_at": utc_now(), "model": cfg["model"], "provider": provider_key, "worker": "loop"}
@@ -58,26 +75,42 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
     remaining = lambda: deadline - time.monotonic()
 
     try:
-        await send({"type": "run", "text": "started", "meta": {"requestId": request_id}})
-        await send({"type": "status", "text": "正在理解你的意图…"})
+        await send({"type": "run", "text": "started", "meta": {"requestId": request_id, "provider": provider_key, "model": cfg["model"], "routeNote": route_note}})
+        status_start = f"{route_note} → {cfg.get('label') or cfg['model']}…" if route_note else "正在理解你的意图…"
+        await send({"type": "status", "text": status_start})
         hb_task = asyncio.create_task(_heartbeat(emit, last_activity))
 
-        system = promptkit.system_prompt()
-        tool_specs, dispatch = await tools_for_intent("normal")
-        raw_messages = body.get("messages") if isinstance(body.get("messages"), list) else []
-        user_text = next((str(m["content"]).strip() for m in reversed(raw_messages) if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()), "")
-        if not user_text:
-            raise ProviderError("empty user message")
-        messages = promptkit.build_messages(session_id, user_text) if session_id else [{"role": "user", "content": user_text}]
+        active_skill, clean_text = resolve_slash_skill(user_text, working_dir)
+        if active_skill:
+            await send({"type": "status", "text": f"已加载技能 /{active_skill['name']}…"})
+        if load_config().get("autoMemory", True) and not active_skill:
+            if saved_mem := maybe_distill_memory(user_text):
+                await send({"type": "status", "text": f"已自动记住：{saved_mem['content'][:28]}"})
 
+        summary = promptkit.session_summary_for(session_id)
+        if session_id and not summary:
+            summary = compact_session_summary(session_id)
+        system = promptkit.system_prompt(query=clean_text, working_dir=working_dir, active_skill=active_skill, session_summary=summary)
+        tool_specs, dispatch = await tools_for_intent("normal")
+        messages = promptkit.build_messages(session_id, clean_text, attachments) if session_id else [{"role": "user", "content": clean_text, **({"attachments": attachments} if attachments else {})}]
+
+        control = CURRENT_RUN.get()
         empty_retries = 1
         for _ in range(MAX_TOOL_ROUNDS + 1):
             if remaining() <= 5:
                 raise TimeoutError(f"run exceeded {MAX_SECONDS}s")
+            if control and (steers := control.drain_steers()):
+                joined = "\n".join(steers)
+                messages.append({"role": "user", "content": f"【主人实时补充指令】\n{joined}"})
+                await send({"type": "status", "text": "已吸收你的实时补充，继续执行…"})
             turn = await asyncio.wait_for(stream_turn(client, cfg, system, messages, tool_specs, on_thinking, on_text), timeout=max(5.0, remaining()))
             if not turn.tool_calls:
                 if not turn.text.strip() and not output_parts and empty_retries > 0 and remaining() > 10:
                     empty_retries -= 1
+                    continue
+                if control and (steers := control.drain_steers()):
+                    messages.append({"role": "assistant", "content": turn.text})
+                    messages.append({"role": "user", "content": f"【主人实时补充指令】\n{' '.join(steers)}"})
                     continue
                 break
             messages.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
@@ -87,17 +120,19 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
                 if status != metrics["last_status"]:
                     metrics["last_status"] = status
                     await send({"type": "status", "text": status})
-                await send({"type": "tool", "name": call["name"], "text": "running", "args": call.get("arguments") or {}})
+                call_args = call.get("arguments") or {}
+                await send({"type": "tool", "name": call["name"], "text": "running", "args": call_args})
                 runner = dispatch.get(call["name"])
                 if runner is None:
                     result_text = f"错误:工具 {call['name']} 不存在。可用工具:{', '.join(dispatch)}"
                 else:
                     try:
-                        result_text = await asyncio.wait_for(runner(call["arguments"] or {}), timeout=min(TOOL_TIMEOUT, max(5.0, remaining())))
+                        result_text = await asyncio.wait_for(runner(call_args), timeout=min(TOOL_TIMEOUT, max(5.0, remaining())))
                     except (ToolError, asyncio.TimeoutError) as exc:
                         result_text = f"错误:{exc if isinstance(exc, ToolError) else '工具执行超时'}。请如实告知用户这部分数据暂不可得,不要编造。"
-                await send({"type": "tool", "name": call["name"], "text": "done", "preview": str(result_text)[:240]})
-                messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": str(result_text)[:30000]})
+                result_str = str(result_text)
+                await send({"type": "tool", "name": call["name"], "text": "done", "args": call_args, "preview": result_str[:240], "output": result_str[:6000]})
+                messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result_str[:30000]})
 
         if not "".join(output_parts).strip():
             if remaining() <= 8:
@@ -107,8 +142,10 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
             if not "".join(output_parts).strip():
                 raise ProviderError(f"{cfg['model']} returned empty output")
 
+        if session_id:
+            compact_session_summary(session_id)
         duration_ms = int((time.monotonic() - t0) * 1000)
-        await send({"type": "done", "text": "", "meta": {"requestId": request_id, "durationMs": duration_ms, "firstTextMs": metrics["first_text_ms"], "toolCalls": metrics["tool_calls"]}})
+        await send({"type": "done", "text": "", "meta": {"requestId": request_id, "durationMs": duration_ms, "firstTextMs": metrics["first_text_ms"], "toolCalls": metrics["tool_calls"], "provider": provider_key, "model": cfg["model"]}})
         run_log.update(status="ok", duration_ms=duration_ms, first_text_ms=metrics["first_text_ms"], tool_calls=metrics["tool_calls"])
     except Exception as exc:
         run_log.update(

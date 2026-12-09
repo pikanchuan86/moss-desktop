@@ -1,4 +1,4 @@
-"""模型流式客户端:openai / anthropic / openai-codex(Responses)。"""
+"""模型流式客户端:openai / anthropic / openai-codex(Responses) + 多模态与智能路由。"""
 
 import base64
 import json
@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import httpx
 
 from auth_store import load_advanced_xai_token, load_flagship_codex_token
+from config_store import load_config
+from settings import PROVIDERS
 
 
 class ProviderError(RuntimeError):
@@ -20,6 +22,14 @@ class TurnResult:
     text: str = ""
     tool_calls: list = field(default_factory=list)
     stop_reason: str = ""
+
+
+def all_providers() -> dict[str, dict]:
+    merged = {k: dict(v) for k, v in PROVIDERS.items()}
+    for pid, spec in (load_config().get("customProviders") or {}).items():
+        if isinstance(spec, dict) and spec.get("base") and spec.get("model"):
+            merged[pid] = dict(spec)
+    return merged
 
 
 def _parse_args(raw) -> dict:
@@ -48,6 +58,26 @@ async def _iter_sse(resp, *, stop_done: bool = True):
                 continue
 
 
+def _split_attachments(m: dict) -> tuple[str, list[dict]]:
+    text = m.get("content") or ""
+    images = []
+    file_notes = []
+    for att in m.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        if att.get("kind") == "image" and str(att.get("dataUrl") or "").startswith("data:image/"):
+            images.append(att)
+        elif att.get("kind") == "file":
+            snippet = str(att.get("text") or "")[:12000]
+            name = att.get("name") or "file"
+            path = att.get("path") or ""
+            header = f"[附件文件: {name}" + (f" ({path})" if path else "") + "]"
+            file_notes.append(f"{header}\n{snippet}" if snippet else header)
+    if file_notes:
+        text = (text + "\n\n" + "\n\n".join(file_notes)).strip()
+    return text, images
+
+
 def _messages_openai(system, messages):
     out = [{"role": "system", "content": system}] if system else []
     for m in messages:
@@ -63,7 +93,14 @@ def _messages_openai(system, messages):
                 ],
             })
         else:
-            out.append({"role": m["role"], "content": m.get("content") or ""})
+            text, images = _split_attachments(m)
+            if m["role"] == "user" and images:
+                parts = [{"type": "text", "text": text or "请查看附图。"}] + [
+                    {"type": "image_url", "image_url": {"url": img["dataUrl"]}} for img in images
+                ]
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": m["role"], "content": text})
     return out
 
 
@@ -84,11 +121,19 @@ def _messages_anthropic(messages):
             ]
             out.append({"role": "assistant", "content": blocks})
         else:
-            role, content = m["role"], m.get("content") or ""
-            if out and out[-1]["role"] == role and isinstance(out[-1].get("content"), str):
-                out[-1]["content"] = (out[-1]["content"] + "\n\n" + content).strip()
+            role = m["role"]
+            text, images = _split_attachments(m)
+            if role == "user" and images:
+                blocks = []
+                for img in images:
+                    if match := re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", img["dataUrl"]):
+                        blocks.append({"type": "image", "source": {"type": "base64", "media_type": match.group(1), "data": match.group(2)}})
+                blocks.append({"type": "text", "text": text or "请查看附图。"})
+                out.append({"role": "user", "content": blocks})
+            elif out and out[-1]["role"] == role and isinstance(out[-1].get("content"), str):
+                out[-1]["content"] = (out[-1]["content"] + "\n\n" + text).strip()
             else:
-                out.append({"role": role, "content": content})
+                out.append({"role": role, "content": text})
     return out
 
 
@@ -138,20 +183,14 @@ async def _stream_openai(client, cfg, system, messages, tools, on_thinking, on_t
 
 async def _stream_anthropic(client, cfg, system, messages, tools, on_thinking, on_text):
     payload = {
-        "model": cfg["model"],
-        "system": system,
-        "messages": _messages_anthropic(messages),
-        "stream": True,
-        "max_tokens": cfg.get("max_tokens", 8192),
+        "model": cfg["model"], "system": system, "messages": _messages_anthropic(messages),
+        "stream": True, "max_tokens": cfg.get("max_tokens", 8192),
     }
     if tools:
         payload["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     headers = {
-        "x-api-key": cfg["key"],
-        "Authorization": f"Bearer {cfg['key']}",
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-        "User-Agent": "moss-desktop/0.1",
+        "x-api-key": cfg["key"], "Authorization": f"Bearer {cfg['key']}",
+        "anthropic-version": "2023-06-01", "Content-Type": "application/json", "User-Agent": "moss-desktop/0.2",
     }
     result, blocks = TurnResult(), {}
     async with client.stream("POST", cfg["base"].rstrip("/") + "/v1/messages", json=payload, headers=headers) as resp:
@@ -186,7 +225,7 @@ async def _stream_anthropic(client, cfg, system, messages, tools, on_thinking, o
 
 
 def resolve_provider(cfg: dict) -> dict:
-    """注入运行时凭证。旗舰=达利欧/Codex;高级=sexreba xAI;极速=Kimi env。"""
+    """注入运行时凭证。旗舰=达利欧/Codex;高级=sexreba xAI;极速=Kimi env;自定义=config.json。"""
     out = dict(cfg)
     auth = str(out.get("auth") or "")
     loaders = {
@@ -203,18 +242,40 @@ def resolve_provider(cfg: dict) -> dict:
 
 
 def provider_ready(cfg: dict) -> bool:
+    if cfg.get("style") == "auto":
+        return any(
+            provider_ready(spec)
+            for pid, spec in all_providers().items()
+            if pid != "auto" and spec.get("style") != "codex-app-server"
+        )
     try:
         return bool(resolve_provider(cfg).get("key"))
     except ProviderError:
         return False
 
 
+def choose_smart_provider(user_text: str, *, working_dir: str = "", has_images: bool = False) -> tuple[str, str]:
+    """智能路由：根据任务复杂度、是否配了自定义模型、凭证可用性挑选最优通道。"""
+    providers = all_providers()
+    ready_custom = [pid for pid, spec in providers.items() if spec.get("auth") == "custom-config" and provider_ready(spec)]
+    short_query = len(user_text.strip()) <= 60 and not working_dir and not has_images and not re.search(r"分析|重构|架构|方案|排查|代码|写一个|优化|评估|对比", user_text)
+    order = (
+        ["fast", *ready_custom, "default", "advanced"]
+        if short_query
+        else [*ready_custom, "default", "advanced", "fast"]
+    )
+    for pid in order:
+        spec = providers.get(pid)
+        if spec and spec.get("style") not in {"auto", "codex-app-server"} and provider_ready(spec):
+            reason = "快速问答路由" if pid == "fast" and short_query else ("自定义首选模型" if pid in ready_custom else "深度推理路由")
+            return pid, reason
+    return "default", "默认旗舰通道"
+
+
 def _codex_headers(access_token: str) -> dict:
     headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "User-Agent": "codex_cli_rs/0.0.0 (Moss Desktop)",
-        "originator": "codex_cli_rs",
+        "Authorization": f"Bearer {access_token}", "Content-Type": "application/json",
+        "User-Agent": "codex_cli_rs/0.0.0 (Moss Desktop)", "originator": "codex_cli_rs",
         "OpenAI-Beta": "responses=experimental",
     }
     try:
@@ -244,7 +305,11 @@ def _messages_codex(messages):
     for m in messages:
         role = m.get("role")
         if role == "user":
-            items.append({"role": "user", "content": [{"type": "input_text", "text": m.get("content") or ""}]})
+            text, images = _split_attachments(m)
+            content = [{"type": "input_text", "text": text or "请查看附图。"}] + [
+                {"type": "input_image", "image_url": img["dataUrl"]} for img in images
+            ]
+            items.append({"role": "user", "content": content})
         elif role == "assistant":
             if m.get("content") or not m.get("tool_calls"):
                 items.append({"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": m.get("content") or ""}]})
