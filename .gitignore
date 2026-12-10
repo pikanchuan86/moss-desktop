@@ -17,3 +17,5 @@ data/
 *.dmg
 .idea/
 .vscode/
+.vercel
+.env*
