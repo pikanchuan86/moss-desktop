@@ -341,6 +341,33 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
         finally:
             ding_settings.BRIDGE_SECRET = old
 
+    async def test_08_open_access_guest_direct_chat_isolation(self) -> None:
+        """免注册直聊模式：两位访客自动获得隔离会话，不可篡改全局设置，关闭模式后返回 403。"""
+        import settings as ding_settings
+        old = ding_settings.OPEN_ACCESS
+        ding_settings.OPEN_ACCESS = True
+        try:
+            async with _asgi_client() as c1, _asgi_client() as c2:
+                g1 = (await c1.post("/api/auth/guest")).json()
+                g1_again = (await c1.post("/api/auth/guest")).json()
+                g2 = (await c2.post("/api/auth/guest")).json()
+                self.assertEqual(g1["user"]["id"], g1_again["user"]["id"])
+                self.assertNotEqual(g1["user"]["id"], g2["user"]["id"])
+                self.assertEqual(g1["user"]["role"], "member")
+                h1 = {"Authorization": f"Bearer {g1['token']}"}
+                h2 = {"Authorization": f"Bearer {g2['token']}"}
+
+                # 访客 A 建会话，访客 B 不可见；且访客不可改全局设置
+                s1 = (await c1.post("/api/sessions", headers=h1, json={"title": "GUEST1_SECRET_PLAN"})).json()
+                self.assertEqual((await c2.get(f"/api/sessions/{s1['id']}", headers=h2)).status_code, 404)
+                self.assertEqual((await c1.put("/api/settings", headers=h1, json={"brandContext": "x"})).status_code, 403)
+
+                # 关闭免注册模式后 /api/auth/guest 返回 403
+                ding_settings.OPEN_ACCESS = False
+                self.assertEqual((await c2.post("/api/auth/guest")).status_code, 403)
+        finally:
+            ding_settings.OPEN_ACCESS = old
+
 
 if __name__ == "__main__":
     unittest.main()

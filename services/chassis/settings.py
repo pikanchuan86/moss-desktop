@@ -47,6 +47,7 @@ PORT = int(os.environ.get("DING_PORT", "8080"))
 SECRET_KEY = _load_or_create_secret(DING_HOME)
 CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
 BRIDGE_SECRET = os.environ.get("DING_BRIDGE_SECRET", "").strip()
+OPEN_ACCESS = os.environ.get("DING_OPEN_ACCESS", "1").strip().lower() not in {"0", "false", "no", "off"}
 ALLOWED_ORIGINS = tuple(
     v.strip() for v in os.environ.get("DING_ALLOWED_ORIGINS", "").split(",") if v.strip()
 )

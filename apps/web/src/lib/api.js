@@ -70,6 +70,7 @@ export function createCloudClient({ baseUrl = DEFAULT_API_BASE, getToken = () =>
 
   return {
     health: () => json("/api/health"),
+    guest: () => post("/api/auth/guest"),
     register: (data) => post("/api/auth/register", data),
     login: (data) => post("/api/auth/login", data),
     logout: () => post("/api/auth/logout"),

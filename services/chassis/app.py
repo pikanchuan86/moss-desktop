@@ -156,10 +156,31 @@ async def health(request: Request):
     }
     unread = sum(1 for x in list_inbox(user["id"], 50) if x.get("unread")) if user else 0
     return {
-        "ok": True, "product": "dingyuanying", "name": "丁元英", "mode": "cloud", "serverless": settings.IS_VERCEL, "version": "1.0.0",
-        "hasUsers": user_count() > 0, "authenticated": bool(user), "user": user,
+        "ok": True, "product": "dingyuanying", "name": "丁元英", "mode": "cloud", "serverless": settings.IS_VERCEL,
+        "openAccess": settings.OPEN_ACCESS, "version": "1.0.0",
+        "hasUsers": any(not str(u.get("email") or "").endswith("@guest.local") for u in list_users()),
+        "authenticated": bool(user), "user": user,
         "maxConcurrent": settings.MAX_CONCURRENT_RUNS, "providers": providers, "unreadInbox": unread,
     }
+
+
+@app.post("/api/auth/guest")
+async def auth_guest(request: Request):
+    """免注册直接开聊：为每个浏览器自动签发隔离的匿名访客会话（member 权限，不可改动全局设置）。"""
+    if not settings.OPEN_ACCESS:
+        return _err("当前站点已关闭免注册直聊，请先登录", 403)
+    existing = _current_user(request)
+    if existing:
+        token = _extract_token(request) or issue_token(existing)
+        return {"ok": True, "user": existing, "token": token}
+    gid = uuid.uuid4().hex[:10]
+    email = f"guest-{gid}@guest.local"
+    user = create_user(email, "我", hash_password(uuid.uuid4().hex), role="member")
+    token = issue_token(user)
+    resp = JSONResponse({"ok": True, "user": user, "token": token})
+    is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=30 * 24 * 3600)
+    return resp
 
 
 @app.post("/api/auth/register")
@@ -170,7 +191,7 @@ async def auth_register(request: Request):
     password = str((body or {}).get("password") or "")
     if "@" not in email or len(password) < 6:
         return _err("请输入有效邮箱，且密码至少 6 位", 400)
-    role = "admin" if user_count() == 0 else "member"
+    role = "admin" if not any(not str(u.get("email") or "").endswith("@guest.local") for u in list_users()) else "member"
     try:
         user = create_user(email, name or email.split("@")[0], hash_password(password), role=role)
     except sqlite3.IntegrityError:

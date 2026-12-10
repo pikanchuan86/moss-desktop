@@ -26,6 +26,8 @@ export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || "");
   const [health, setHealth] = useState(null);
   const [user, setUser] = useState(null);
+  const [booting, setBooting] = useState(true);
+  const [showAuth, setShowAuth] = useState(false);
   const [authMode, setAuthMode] = useState("login");
   const [authForm, setAuthForm] = useState({ email: "", name: "", password: "" });
   const [authError, setAuthError] = useState("");
@@ -69,12 +71,30 @@ export default function App() {
   const { messages, busy, stopping, status, thinking, liveTools, pendingCount: queueLen, error } = currentSession;
 
   const refreshHealth = useCallback(async () => {
-    const h = await client.health();
-    setHealth(h);
-    setUser(h.user || null);
-    setUnreadInbox(h.unreadInbox || 0);
-    if (!h.hasUsers) setAuthMode("register");
-    return h;
+    try {
+      const h = await client.health();
+      setHealth(h);
+      if (h.user) {
+        setUser(h.user);
+        setUnreadInbox(h.unreadInbox || 0);
+        return h;
+      }
+      if (h.openAccess) {
+        const res = await client.guest();
+        localStorage.setItem(TOKEN_KEY, res.token);
+        setToken(res.token);
+        tokenRef.current = res.token;
+        setUser(res.user);
+        setUnreadInbox(0);
+        return { ...h, authenticated: true, user: res.user };
+      }
+      setUser(null);
+      setUnreadInbox(0);
+      if (!h.hasUsers) setAuthMode("register");
+      return h;
+    } finally {
+      setBooting(false);
+    }
   }, [client]);
 
   useEffect(() => { void refreshHealth().catch((e) => setAuthError(String(e.message || e))); }, [refreshHealth]);
@@ -128,6 +148,7 @@ export default function App() {
       setToken(res.token);
       tokenRef.current = res.token;
       setUser(res.user);
+      setShowAuth(false);
       queue.resetAll();
       await refreshHealth();
     } catch (err) {
@@ -143,6 +164,10 @@ export default function App() {
     setUser(null);
     setSessions([]);
     queue.resetAll();
+    if (health?.openAccess) {
+      setShowAuth(false);
+      await refreshHealth();
+    }
   }
 
   async function addFiles(fileList) {
@@ -173,7 +198,19 @@ export default function App() {
   const matchedSkills = slashMatch ? skills.filter((s) => s.name.toLowerCase().includes(slashMatch[1].toLowerCase())).slice(0, 6) : [];
   const lastAssistantId = [...messages].reverse().find((m) => m.role === "assistant")?.id;
 
-  if (!user) {
+  if (booting && !user) {
+    return (
+      <div className="auth-shell" data-theme={theme}>
+        <div className="auth-card">
+          <div className="brand-mark">DING YUANYING · CLOUD</div>
+          <h1>丁元英</h1>
+          <p className="muted">正在进入对话工作台…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user || showAuth) {
     return (
       <div className="auth-shell" data-theme={theme}>
         <form className="auth-card" onSubmit={submitAuth}>
@@ -181,8 +218,8 @@ export default function App() {
           <h1>丁元英 · 市场规律与增长策略大师</h1>
           <p className="muted">
             {health && !health.hasUsers
-              ? "首次启动：注册首个管理员账号，即可开启云端市场策略对话、情报雷达与团队知识库。"
-              : "登录你的丁元英云端工作台，手机与电脑实时同步。"}
+              ? "注册管理员账号可配置团队品牌语境与模型；平时可直接免注册对话。"
+              : "登录你的丁元英云端工作台，跨设备同步历史记录。"}
           </p>
           <input type="email" required value={authForm.email} onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} placeholder="工作邮箱" />
           {authMode === "register" ? (
@@ -194,6 +231,9 @@ export default function App() {
           <button type="button" className="link-btn" onClick={() => { setAuthMode(authMode === "login" ? "register" : "login"); setAuthError(""); }}>
             {authMode === "login" ? "没有账号？去注册" : "已有账号？去登录"}
           </button>
+          {health?.openAccess && user ? (
+            <button type="button" className="link-btn" onClick={() => setShowAuth(false)}>返回直接对话</button>
+          ) : null}
         </form>
       </div>
     );
@@ -253,8 +293,17 @@ export default function App() {
 
         <div className="sidebar-foot">
           <div className="dot ok" />
-          <span>{user.name} · {user.role}</span>
-          <button type="button" className="link-btn" onClick={() => void logout()}>退出</button>
+          {String(user.email || "").endsWith("@guest.local") ? (
+            <>
+              <span>免注册直聊</span>
+              <button type="button" className="link-btn" onClick={() => { setAuthMode(health?.hasUsers ? "login" : "register"); setShowAuth(true); }}>账号</button>
+            </>
+          ) : (
+            <>
+              <span>{user.name} · {user.role}</span>
+              <button type="button" className="link-btn" onClick={() => void logout()}>退出</button>
+            </>
+          )}
         </div>
       </aside>
 
