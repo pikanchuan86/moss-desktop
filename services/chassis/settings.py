@@ -46,6 +46,7 @@ HOST = os.environ.get("DING_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DING_PORT", "8080"))
 SECRET_KEY = _load_or_create_secret(DING_HOME)
 CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
+BRIDGE_SECRET = os.environ.get("DING_BRIDGE_SECRET", "").strip()
 ALLOWED_ORIGINS = tuple(
     v.strip() for v in os.environ.get("DING_ALLOWED_ORIGINS", "").split(",") if v.strip()
 )
@@ -84,11 +85,16 @@ PROVIDERS = {
         "max_tokens": 8192, "auth": "env-anthropic",
     },
     "qwen": {
-        "label": "通义千问 Qwen", "style": "openai",
+        "label": os.environ.get("QWEN_LABEL", "通义千问 Qwen"), "style": "openai",
         "base": os.environ.get("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
         "key": _first_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"),
         "model": os.environ.get("QWEN_MODEL", "qwen-max"),
         "max_tokens": 8192, "auth": "env-qwen",
+        **(
+            {"extra": {"chat_template_kwargs": {"enable_thinking": False}}}
+            if os.environ.get("QWEN_ENABLE_THINKING", "").strip().lower() in {"0", "false", "no", "off"}
+            else {}
+        ),
     },
     "deepseek": {
         "label": "DeepSeek", "style": "openai",

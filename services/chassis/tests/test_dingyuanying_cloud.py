@@ -324,6 +324,23 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ok_cron.status_code, 200)
             self.assertTrue(ok_cron.json()["ok"])
 
+    async def test_07_bridge_secret_middleware(self) -> None:
+        """配置 DING_BRIDGE_SECRET 时，无密钥直连返回 403，带正确密钥正常返回 200。"""
+        import settings as ding_settings
+        old = ding_settings.BRIDGE_SECRET
+        ding_settings.BRIDGE_SECRET = "super-bridge-secret-token"
+        try:
+            async with _asgi_client() as client:
+                r_no = await client.get("/api/health")
+                self.assertEqual(r_no.status_code, 403)
+                r_bad = await client.get("/api/health", headers={"X-Ding-Bridge-Secret": "wrong"})
+                self.assertEqual(r_bad.status_code, 403)
+                r_ok = await client.get("/api/health", headers={"X-Ding-Bridge-Secret": "super-bridge-secret-token"})
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(r_ok.json()["product"], "dingyuanying")
+        finally:
+            ding_settings.BRIDGE_SECRET = old
+
 
 if __name__ == "__main__":
     unittest.main()

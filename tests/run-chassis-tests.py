@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix="dingyuanying-tests-") as temporary:
         "DING_HOST": "127.0.0.1",
         "DING_PORT": "0",
         "CRON_SECRET": "test-cron-secret",
+        "DING_BRIDGE_SECRET": "",
         "VERCEL": "",
         "VERCEL_ENV": "",
         "OPENAI_API_KEY": "",

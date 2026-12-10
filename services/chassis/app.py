@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import sqlite3
 import time
@@ -37,7 +38,26 @@ from store import (
     upsert_competitor, upsert_memory, user_count,
 )
 
+class _BridgeSecretMiddleware:
+    """当配置了 DING_BRIDGE_SECRET 时，仅允许携带匹配密钥的网关（如 Vercel）访问。"""
+
+    def __init__(self, asgi_app):
+        self._app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        secret = settings.BRIDGE_SECRET
+        if secret and scope.get("type") == "http":
+            headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+            provided = headers.get(b"x-ding-bridge-secret", b"").decode("utf-8", "ignore").strip()
+            if not provided or not hmac.compare_digest(provided, secret):
+                resp = JSONResponse({"error": "forbidden"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+        await self._app(scope, receive, send)
+
+
 app = FastAPI(title="Ding Yuanying Cloud Agent", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(_BridgeSecretMiddleware)
 if settings.ALLOWED_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
@@ -157,7 +177,8 @@ async def auth_register(request: Request):
         return _err("该邮箱已注册", 409)
     token = issue_token(user)
     resp = JSONResponse({"ok": True, "user": user, "token": token})
-    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=settings.IS_VERCEL, max_age=7 * 24 * 3600)
+    is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
     return resp
 
 
@@ -172,7 +193,8 @@ async def auth_login(request: Request):
     user = {k: record[k] for k in ("id", "email", "name", "role", "created_at", "updated_at")}
     token = issue_token(user)
     resp = JSONResponse({"ok": True, "user": user, "token": token})
-    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=settings.IS_VERCEL, max_age=7 * 24 * 3600)
+    is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
     return resp
 
 
