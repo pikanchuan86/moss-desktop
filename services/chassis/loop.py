@@ -1,4 +1,4 @@
-"""丁元英云端薄 agent loop：智能路由、营销技能激活、实时插话、引用溯源与记忆提炼。"""
+"""特劳特云端薄 agent loop：智能路由、营销技能激活、实时插话、引用溯源与记忆提炼。"""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ async def run_loop(client: httpx.AsyncClient, body: dict, emit) -> None:
 
     try:
         await send({"type": "run", "text": "started", "meta": {"requestId": request_id, "provider": provider_key, "model": cfg["model"], "routeNote": route_note}})
-        await send({"type": "status", "text": f"{route_note} → {cfg.get('label') or cfg['model']}…" if route_note else "丁元英正在研判任务…"})
+        await send({"type": "status", "text": f"{route_note} → {cfg.get('label') or cfg['model']}…" if route_note else "特劳特正在研判任务…"})
         hb_task = asyncio.create_task(_heartbeat(emit, last_activity))
 
         active_skill, clean_text = resolve_slash_skill(user_text)

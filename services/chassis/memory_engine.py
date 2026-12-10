@@ -63,7 +63,7 @@ def compact_session_summary(user_id: str, session_id: str, *, keep_recent: int =
         text = str(item.get("content") or "").strip().replace("\n", " ")
         if not text:
             continue
-        label = "用户" if item.get("role") == "user" else "丁元英"
+        label = "用户" if item.get("role") == "user" else "特劳特"
         points.append(f"- {label}: {text[:140]}")
     summary = "\n".join(points[-18:])[:2400]
     if summary:

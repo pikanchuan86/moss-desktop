@@ -1,5 +1,5 @@
 async function readNdjson(res, { onEvent, onRun, sessionId }) {
-  const sid = res.headers.get("X-Ding-Session-Id") || sessionId;
+  const sid = res.headers.get("X-Trout-Session-Id") || sessionId;
   if (!res.body) throw new Error("服务端未返回响应流");
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -16,7 +16,7 @@ async function readNdjson(res, { onEvent, onRun, sessionId }) {
     onEvent?.(event, sid);
   };
   try {
-    reportRun(res.headers.get("X-Ding-Run-Id"));
+    reportRun(res.headers.get("X-Trout-Run-Id"));
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;

@@ -1,11 +1,11 @@
-# 丁元英（Ding Yuanying）— 市场规律与增长策略大师云端 Agent
+# 特劳特（Trout）— 定位与营销大师云端 Agent
 
-**丁元英（Ding Yuanying）** 是一个面向公网部署、多用户强隔离的 **云端市场与增长策略 AI Agent**，原生适配 **手机端与桌面端浏览器**，既支持 **Vercel 一键上线（`https://dingyuanying.vercel.app`）**，也支持 **Docker / 云主机持久化单容器部署**。
+**特劳特（Trout）** 是一个面向公网部署、多用户强隔离的 **云端市场与增长策略 AI Agent**，原生适配 **手机端与桌面端浏览器**，既支持 **Vercel 一键上线（`https://trout.vercel.app`）**，也支持 **Docker / 云主机持久化单容器部署**。
 
 ## 核心能力
 
 - **战略对话工作台**：最多 4 会话并发运行、运行中实时纠偏（`steer`）、随时停止、图片与文档附件分析、引用来源条与工具执行轨迹。
-- **内置 5 大营销 `/` 斜杠技能**：`/竞品拆解`、`/舆情研判`、`/营销策略`、`/爆款文案`、`/周报复盘`，并支持在 `$DING_HOME/skills` 下扩展自定义 `SKILL.md`。
+- **内置 5 大营销 `/` 斜杠技能**：`/竞品拆解`、`/舆情研判`、`/营销策略`、`/爆款文案`、`/周报复盘`，并支持在 `$TROUT_HOME/skills` 下扩展自定义 `SKILL.md`。
 - **确定性情报雷达（Intel Radar）**：配置竞品档案与 RSS/新闻信源，支持 URL/哈希去重、相关性分级、结构化解读与一键生成「市场情报简报」投递至收件箱。
 - **三层安全闸门（Safety Gate）**：
   1. **事实溯源**：无信源出处的情报自动拦截转入待审（`pending_review`）。
@@ -21,7 +21,7 @@
 ├── api/index.py              # Vercel Serverless Python FastAPI 入口
 ├── apps/web/                 # React 19 + Vite 响应式 Web 前端（手机抽屉 + 桌面侧栏）
 ├── services/chassis/         # FastAPI 云端后端（多用户鉴权、Agent 循环、情报雷达、三层闸门、调度器）
-├── assets/dingyuanying/      # 丁元英人设 SOUL.md 与 5 个内置营销 SKILL.md
+├── assets/trout/      # 特劳特人设 SOUL.md 与 5 个内置营销 SKILL.md
 ├── scripts/                  # start-cloud.sh / dev.sh / setup-chassis.sh
 ├── tests/                    # 隔离回归测试入口 run-chassis-tests.py
 ├── vercel.json               # Vercel 前端构建 + /api/* Python 路由配置
@@ -31,19 +31,19 @@
 
 ## 快速部署
 
-### 方式一：Vercel 一键上线（`https://dingyuanying.vercel.app`）
+### 方式一：Vercel 一键上线（`https://trout.vercel.app`）
 
 ```bash
 # 安装并登录 Vercel CLI 后，在项目根目录执行：
-vercel --name dingyuanying --prod
+vercel --name trout --prod
 ```
 
 在 Vercel 项目环境变量中配置：
-- `DING_SECRET_KEY`（32 位以上随机字符串，保证登录态跨冷启动稳定）
+- `TROUT_SECRET_KEY`（32 位以上随机字符串，保证登录态跨冷启动稳定）
 - 至少一个模型 Key（如 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY` / `KIMI_API_KEY`）
 - 可选：`CRON_SECRET`（用于保护 `/api/cron/intel` 定时情报巡检）
 
-> **存储说明**：Vercel Serverless 默认使用临时文件系统 `/tmp/dingyuanying`（适合对外演示与体验）；若需要长期持久化数据与 24 小时后台调度，可使用下方 Docker 部署后端，并在 Vercel 前端配置 `VITE_API_BASE` 指向你的持久化 API 域名。
+> **存储说明**：Vercel Serverless 默认使用临时文件系统 `/tmp/trout`（适合对外演示与体验）；若需要长期持久化数据与 24 小时后台调度，可使用下方 Docker 部署后端，并在 Vercel 前端配置 `VITE_API_BASE` 指向你的持久化 API 域名。
 
 ### 方式二：Docker 持久化部署（推荐团队长期使用）
 

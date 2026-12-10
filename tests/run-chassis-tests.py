@@ -1,4 +1,4 @@
-"""Run Ding Yuanying Cloud Agent backend tests in an isolated temp home."""
+"""Run Trout Cloud Agent backend tests in an isolated temp home."""
 
 from __future__ import annotations
 
@@ -11,18 +11,18 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-with tempfile.TemporaryDirectory(prefix="dingyuanying-tests-") as temporary:
+with tempfile.TemporaryDirectory(prefix="trout-tests-") as temporary:
     home = Path(temporary)
     env = dict(os.environ)
     env.update({
-        "DING_HOME": str(home),
-        "DING_DATA": str(home / "data"),
-        "DING_SECRET_KEY": "isolated-dingyuanying-test-secret-key-0123456789",
-        "DING_ALLOWED_ORIGINS": "",
-        "DING_HOST": "127.0.0.1",
-        "DING_PORT": "0",
+        "TROUT_HOME": str(home),
+        "TROUT_DATA": str(home / "data"),
+        "TROUT_SECRET_KEY": "isolated-trout-test-secret-key-0123456789",
+        "TROUT_ALLOWED_ORIGINS": "",
+        "TROUT_HOST": "127.0.0.1",
+        "TROUT_PORT": "0",
         "CRON_SECRET": "test-cron-secret",
-        "DING_BRIDGE_SECRET": "",
+        "TROUT_BRIDGE_SECRET": "",
         "VERCEL": "",
         "VERCEL_ENV": "",
         "OPENAI_API_KEY": "",
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="dingyuanying-tests-") as temporary:
         "KIMI_API_KEY": "",
         "KIMI_KEY": "",
         "TAVILY_API_KEY": "",
-        "DING_PROXY_URL": "",
+        "TROUT_PROXY_URL": "",
         "PYTHONDONTWRITEBYTECODE": "1",
     })
     result = subprocess.run(

@@ -5,9 +5,9 @@ import { renderMarkdown } from "./lib/markdown.js";
 import { CitationBar, ToolRail } from "./components/ToolCards.jsx";
 import { InboxView, IntelRadarView, KnowledgeView, MemoryView, SchedulerView, SettingsView } from "./components/WorkspaceViews.jsx";
 
-const TOKEN_KEY = "ding.token";
-const THEME_KEY = "ding.theme";
-const PROVIDER_KEY = "ding.provider";
+const TOKEN_KEY = "trout.token";
+const THEME_KEY = "trout.theme";
+const PROVIDER_KEY = "trout.provider";
 
 async function readAttachment(file) {
   if (file.type?.startsWith("image/")) {
@@ -202,8 +202,8 @@ export default function App() {
     return (
       <div className="auth-shell" data-theme={theme}>
         <div className="auth-card">
-          <div className="brand-mark">DING YUANYING · CLOUD</div>
-          <h1>丁元英</h1>
+          <div className="brand-mark">TROUT · CLOUD</div>
+          <h1>特劳特</h1>
           <p className="muted">正在进入对话工作台…</p>
         </div>
       </div>
@@ -214,12 +214,12 @@ export default function App() {
     return (
       <div className="auth-shell" data-theme={theme}>
         <form className="auth-card" onSubmit={submitAuth}>
-          <div className="brand-mark">DING YUANYING · CLOUD</div>
-          <h1>丁元英 · 市场规律与增长策略大师</h1>
+          <div className="brand-mark">TROUT · CLOUD</div>
+          <h1>特劳特 · 定位与营销大师</h1>
           <p className="muted">
             {health && !health.hasUsers
               ? "注册管理员账号可配置团队品牌语境与模型；平时可直接免注册对话。"
-              : "登录你的丁元英云端工作台，跨设备同步历史记录。"}
+              : "登录你的特劳特云端工作台，跨设备同步历史记录。"}
           </p>
           <input type="email" required value={authForm.email} onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} placeholder="工作邮箱" />
           {authMode === "register" ? (
@@ -252,10 +252,10 @@ export default function App() {
       <aside className={`sidebar ${drawerOpen ? "open" : ""}`}>
         <div className="brand">
           <div className="brand-row">
-            <span className="brand-mark">DING YUANYING</span>
+            <span className="brand-mark">TROUT</span>
             <button type="button" className="icon-btn" onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}>{theme === "light" ? "☾" : "☀"}</button>
           </div>
-          <div className="brand-sub">市场规律与增长策略大师 · 丁元英</div>
+          <div className="brand-sub">定位与营销大师 · 特劳特</div>
         </div>
 
         <button className="btn primary" onClick={() => { queue.createDraft(); switchView("chat"); setInput(""); setAttachments([]); }}>+ 新营销任务</button>
@@ -311,7 +311,7 @@ export default function App() {
         <header className="topbar">
           <div className="top-left">
             <button type="button" className="icon-btn mobile-menu" onClick={() => setDrawerOpen((v) => !v)}>☰</button>
-            <div className="top-title">丁元英 · 市场大师</div>
+            <div className="top-title">特劳特 · 市场大师</div>
           </div>
           <div className="top-actions">
             <select value={provider} onChange={(e) => setProvider(e.target.value)}>
@@ -346,7 +346,7 @@ export default function App() {
 
                 {messages.map((m) => (
                   <article key={m.id} className={`bubble ${m.role}`}>
-                    <div className="role">{m.role === "user" ? user.name : "丁元英"}</div>
+                    <div className="role">{m.role === "user" ? user.name : "特劳特"}</div>
                     {m.attachments?.length ? (
                       <div className="att-row">
                         {m.attachments.map((att, idx) => att.kind === "image" ? <img key={idx} src={att.dataUrl} alt={att.name} className="att-img" /> : <span key={idx} className="badge">📄 {att.name}</span>)}

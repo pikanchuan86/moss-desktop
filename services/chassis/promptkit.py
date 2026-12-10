@@ -1,4 +1,4 @@
-"""丁元英上下文组装器（AssembledContext）：SOUL + 品牌语境 + 竞品 + 用户记忆 + 知识/情报 + 技能。"""
+"""特劳特上下文组装器（AssembledContext）：SOUL + 品牌语境 + 竞品 + 用户记忆 + 知识/情报 + 技能。"""
 
 from __future__ import annotations
 

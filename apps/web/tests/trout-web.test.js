@@ -124,8 +124,8 @@ test("createCloudClient attaches Bearer header and parses NDJSON run stream", as
       status: 200,
       headers: {
         "Content-Type": "application/x-ndjson",
-        "X-Ding-Run-Id": "run-xyz",
-        "X-Ding-Session-Id": "sess-xyz",
+        "X-Trout-Run-Id": "run-xyz",
+        "X-Trout-Session-Id": "sess-xyz",
       },
     });
   };

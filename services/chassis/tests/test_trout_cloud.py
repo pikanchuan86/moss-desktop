@@ -1,4 +1,4 @@
-"""丁元英云端市场大师 Agent 综合回归测试。
+"""特劳特云端市场大师 Agent 综合回归测试。
 
 覆盖：
 1. 多用户注册/登录/Cookie+Bearer 鉴权 & RBAC 权限边界
@@ -25,7 +25,7 @@ CHASSIS_DIR = Path(__file__).resolve().parents[1]
 if str(CHASSIS_DIR) not in sys.path:
     sys.path.insert(0, str(CHASSIS_DIR))
 
-import app as ding_app  # noqa: E402
+import app as trout_app  # noqa: E402
 import intel_pipeline  # noqa: E402
 import promptkit  # noqa: E402
 import run_control  # noqa: E402
@@ -37,11 +37,11 @@ import tools  # noqa: E402
 
 
 def _asgi_client() -> httpx.AsyncClient:
-    transport = httpx.ASGITransport(app=ding_app.app)
+    transport = httpx.ASGITransport(app=trout_app.app)
     return httpx.AsyncClient(transport=transport, base_url="http://testserver")
 
 
-class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
+class TestTroutCloud(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         store.init_db()
@@ -57,8 +57,8 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             health = await client.get("/api/health")
             self.assertEqual(health.status_code, 200)
             hdata = health.json()
-            self.assertEqual(hdata["product"], "dingyuanying")
-            self.assertEqual(hdata["name"], "丁元英")
+            self.assertEqual(hdata["product"], "trout")
+            self.assertEqual(hdata["name"], "特劳特")
             self.assertEqual(hdata["mode"], "cloud")
 
             # 未登录访问受保护接口返回 401
@@ -214,7 +214,7 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(blocked["insight"]["review_status"], "pending_review")
 
         brief = intel_pipeline.format_morning_brief()
-        self.assertIn("丁元英市场情报简报", brief)
+        self.assertIn("特劳特市场情报简报", brief)
         self.assertIn("AlphaCloud", brief)
 
     async def test_04_cloud_tools_ssrf_and_skills(self) -> None:
@@ -293,7 +293,7 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             # 验证登录接口
             login = await client.post("/api/auth/login", json={"email": "smoke@example.com", "password": "Pass123456!"})
             self.assertEqual(login.status_code, 200)
-            self.assertIn("ding_token", login.cookies)
+            self.assertIn("trout_token", login.cookies)
 
             # 录入情报并生成晨报
             ing = await client.post("/api/intel/ingest", headers=hdr, json={
@@ -306,7 +306,7 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
 
             brief = await client.post("/api/intel/brief", headers=hdr)
             self.assertEqual(brief.status_code, 200, brief.text)
-            self.assertIn("丁元英市场情报简报", brief.json()["item"]["content"])
+            self.assertIn("特劳特市场情报简报", brief.json()["item"]["content"])
 
             inbox = await client.get("/api/inbox", headers=hdr)
             self.assertEqual(inbox.status_code, 200)
@@ -315,7 +315,7 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             # 已构建 SPA 静态页可由同一服务托管
             root = await client.get("/")
             self.assertEqual(root.status_code, 200)
-            self.assertIn("丁元英", root.text)
+            self.assertIn("特劳特", root.text)
 
             # Vercel Cron 入口鉴权校验
             deny_cron = await client.get("/api/cron/intel")
@@ -325,27 +325,27 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok_cron.json()["ok"])
 
     async def test_07_bridge_secret_middleware(self) -> None:
-        """配置 DING_BRIDGE_SECRET 时，无密钥直连返回 403，带正确密钥正常返回 200。"""
-        import settings as ding_settings
-        old = ding_settings.BRIDGE_SECRET
-        ding_settings.BRIDGE_SECRET = "super-bridge-secret-token"
+        """配置 TROUT_BRIDGE_SECRET 时，无密钥直连返回 403，带正确密钥正常返回 200。"""
+        import settings as trout_settings
+        old = trout_settings.BRIDGE_SECRET
+        trout_settings.BRIDGE_SECRET = "super-bridge-secret-token"
         try:
             async with _asgi_client() as client:
                 r_no = await client.get("/api/health")
                 self.assertEqual(r_no.status_code, 403)
-                r_bad = await client.get("/api/health", headers={"X-Ding-Bridge-Secret": "wrong"})
+                r_bad = await client.get("/api/health", headers={"X-Trout-Bridge-Secret": "wrong"})
                 self.assertEqual(r_bad.status_code, 403)
-                r_ok = await client.get("/api/health", headers={"X-Ding-Bridge-Secret": "super-bridge-secret-token"})
+                r_ok = await client.get("/api/health", headers={"X-Trout-Bridge-Secret": "super-bridge-secret-token"})
                 self.assertEqual(r_ok.status_code, 200)
-                self.assertEqual(r_ok.json()["product"], "dingyuanying")
+                self.assertEqual(r_ok.json()["product"], "trout")
         finally:
-            ding_settings.BRIDGE_SECRET = old
+            trout_settings.BRIDGE_SECRET = old
 
     async def test_08_open_access_guest_direct_chat_isolation(self) -> None:
         """免注册直聊模式：两位访客自动获得隔离会话，不可篡改全局设置，关闭模式后返回 403。"""
-        import settings as ding_settings
-        old = ding_settings.OPEN_ACCESS
-        ding_settings.OPEN_ACCESS = True
+        import settings as trout_settings
+        old = trout_settings.OPEN_ACCESS
+        trout_settings.OPEN_ACCESS = True
         try:
             async with _asgi_client() as c1, _asgi_client() as c2:
                 g1 = (await c1.post("/api/auth/guest")).json()
@@ -363,10 +363,10 @@ class TestDingYuanyingCloud(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await c1.put("/api/settings", headers=h1, json={"brandContext": "x"})).status_code, 403)
 
                 # 关闭免注册模式后 /api/auth/guest 返回 403
-                ding_settings.OPEN_ACCESS = False
+                trout_settings.OPEN_ACCESS = False
                 self.assertEqual((await c2.post("/api/auth/guest")).status_code, 403)
         finally:
-            ding_settings.OPEN_ACCESS = old
+            trout_settings.OPEN_ACCESS = old
 
 
 if __name__ == "__main__":

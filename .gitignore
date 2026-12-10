@@ -11,7 +11,7 @@ apps/desktop/dist/
 apps/desktop/release/
 apps/desktop/node_modules/
 .moss-local/
-.dingyuanying/
+.trout/
 .vercel/
 data/
 *.dmg

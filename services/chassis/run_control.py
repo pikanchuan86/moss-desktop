@@ -41,7 +41,7 @@ class RunControl:
             self.citations.append({"title": title[:120], "url": url, "source": source})
 
 
-CURRENT_RUN: ContextVar[RunControl | None] = ContextVar("ding_current_run", default=None)
+CURRENT_RUN: ContextVar[RunControl | None] = ContextVar("trout_current_run", default=None)
 
 
 def current_run() -> RunControl:

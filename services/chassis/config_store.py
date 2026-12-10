@@ -1,4 +1,4 @@
-"""丁元英云端配置中心：品牌语境、模型接入、违禁词库与 SOUL.md 管理。"""
+"""特劳特云端配置中心：品牌语境、模型接入、违禁词库与 SOUL.md 管理。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ _DEFAULTS: dict[str, Any] = {
     "autoMemory": True,
     "brandContext": {
         "brandName": "我的品牌 / 业务线",
-        "positioning": "请在设置中填写你的核心业务定位、产品矩阵与目标客群，丁元英会在每次分析与情报解读中自动结合。",
+        "positioning": "请在设置中填写你的核心业务定位、产品矩阵与目标客群，特劳特会在每次分析与情报解读中自动结合。",
         "audience": "",
         "keyGoals": "",
         "tone": "专业、克制、重数据与洞察、给出可执行动作",
@@ -27,11 +27,11 @@ _DEFAULTS: dict[str, Any] = {
 
 
 def config_path() -> Path:
-    return settings.DING_HOME / "config.json"
+    return settings.TROUT_HOME / "config.json"
 
 
 def user_soul_path() -> Path:
-    return settings.DING_HOME / "SOUL.md"
+    return settings.TROUT_HOME / "SOUL.md"
 
 
 def load_config() -> dict[str, Any]:
@@ -148,7 +148,7 @@ def read_soul_text() -> tuple[str, str]:
     source = settings.SOUL_PATH if settings.SOUL_PATH.is_file() else settings.DEFAULT_SOUL
     if source.is_file():
         return source.read_text(encoding="utf-8", errors="replace"), str(source)
-    return "你是丁元英，洞察市场底层规律与商业格局的云端营销策略大师。结论先行、按规律办事、讲证据、可溯源。", ""
+    return "你是特劳特，洞察市场底层规律与商业格局的云端营销策略大师。结论先行、按规律办事、讲证据、可溯源。", ""
 
 
 def save_soul_text(text: str) -> str:

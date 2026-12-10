@@ -1,4 +1,4 @@
-"""丁元英云端市场大师 Agent 服务：多用户认证、战略对话、情报管线、知识库/竞品与 Web/Vercel 托管。"""
+"""特劳特云端市场大师 Agent 服务：多用户认证、战略对话、情报管线、知识库/竞品与 Web/Vercel 托管。"""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from store import (
 )
 
 class _BridgeSecretMiddleware:
-    """当配置了 DING_BRIDGE_SECRET 时，仅允许携带匹配密钥的网关（如 Vercel）访问。"""
+    """当配置了 TROUT_BRIDGE_SECRET 时，仅允许携带匹配密钥的网关（如 Vercel）访问。"""
 
     def __init__(self, asgi_app):
         self._app = asgi_app
@@ -48,7 +48,7 @@ class _BridgeSecretMiddleware:
         secret = settings.BRIDGE_SECRET
         if secret and scope.get("type") == "http":
             headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
-            provided = headers.get(b"x-ding-bridge-secret", b"").decode("utf-8", "ignore").strip()
+            provided = headers.get(b"x-trout-bridge-secret", b"").decode("utf-8", "ignore").strip()
             if not provided or not hmac.compare_digest(provided, secret):
                 resp = JSONResponse({"error": "forbidden"}, status_code=403)
                 await resp(scope, receive, send)
@@ -56,7 +56,7 @@ class _BridgeSecretMiddleware:
         await self._app(scope, receive, send)
 
 
-app = FastAPI(title="Ding Yuanying Cloud Agent", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trout Cloud Agent", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(_BridgeSecretMiddleware)
 if settings.ALLOWED_ORIGINS:
     app.add_middleware(
@@ -65,7 +65,7 @@ if settings.ALLOWED_ORIGINS:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
-        expose_headers=["X-Ding-Session-Id", "X-Ding-Run-Id"],
+        expose_headers=["X-Trout-Session-Id", "X-Trout-Run-Id"],
     )
 
 MODEL_CLIENT = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=30.0))
@@ -81,7 +81,7 @@ def _extract_token(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.cookies.get("ding_token") or "").strip()
+    return (request.cookies.get("trout_token") or "").strip()
 
 
 def _current_user(request: Request) -> dict[str, Any] | None:
@@ -109,7 +109,7 @@ async def _run_scheduled_job(sched: dict, session_id: str) -> tuple[str, str]:
     cfg = providers.get(provider_key) or next(iter(providers.values()))
     run_id = create_run(owner_id, session_id, provider_key, cfg["model"])
     envelope = {
-        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "dingyuanying-cloud-1.0"},
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "trout-cloud-1.0"},
         "userId": owner_id, "sessionId": session_id, "intent": "normal", "lang": "zh",
         "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": prompt}], "context": {"scheduled": True},
@@ -156,7 +156,7 @@ async def health(request: Request):
     }
     unread = sum(1 for x in list_inbox(user["id"], 50) if x.get("unread")) if user else 0
     return {
-        "ok": True, "product": "dingyuanying", "name": "丁元英", "mode": "cloud", "serverless": settings.IS_VERCEL,
+        "ok": True, "product": "trout", "name": "特劳特", "mode": "cloud", "serverless": settings.IS_VERCEL,
         "openAccess": settings.OPEN_ACCESS, "version": "1.0.0",
         "hasUsers": any(not str(u.get("email") or "").endswith("@guest.local") for u in list_users()),
         "authenticated": bool(user), "user": user,
@@ -179,7 +179,7 @@ async def auth_guest(request: Request):
     token = issue_token(user)
     resp = JSONResponse({"ok": True, "user": user, "token": token})
     is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
-    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=30 * 24 * 3600)
+    resp.set_cookie("trout_token", token, httponly=True, samesite="lax", secure=is_https, max_age=30 * 24 * 3600)
     return resp
 
 
@@ -199,7 +199,7 @@ async def auth_register(request: Request):
     token = issue_token(user)
     resp = JSONResponse({"ok": True, "user": user, "token": token})
     is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
-    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
+    resp.set_cookie("trout_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
     return resp
 
 
@@ -215,14 +215,14 @@ async def auth_login(request: Request):
     token = issue_token(user)
     resp = JSONResponse({"ok": True, "user": user, "token": token})
     is_https = settings.IS_VERCEL or request.headers.get("x-forwarded-proto", "").lower() == "https"
-    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
+    resp.set_cookie("trout_token", token, httponly=True, samesite="lax", secure=is_https, max_age=7 * 24 * 3600)
     return resp
 
 
 @app.post("/api/auth/logout")
 async def auth_logout():
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie("ding_token")
+    resp.delete_cookie("trout_token")
     return resp
 
 
@@ -497,7 +497,7 @@ async def chat_endpoint(request: Request):
     cfg = providers[provider_key]
     run_id = create_run(user["id"], session_id, provider_key, cfg["model"])
     envelope = {
-        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "dingyuanying-cloud-1.0"},
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "trout-cloud-1.0"},
         "userId": user["id"], "sessionId": session_id, "attachments": attachments, "intent": "normal", "lang": "zh",
         "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": user_text}],
@@ -506,7 +506,7 @@ async def chat_endpoint(request: Request):
     return StreamingResponse(
         run_ndjson(envelope, user["id"], session_id, run_id),
         media_type="application/x-ndjson; charset=utf-8",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Ding-Session-Id": session_id, "X-Ding-Run-Id": run_id},
+        headers={"Cache-Control": "no-cache, no-transform", "X-Trout-Session-Id": session_id, "X-Trout-Run-Id": run_id},
     )
 
 
@@ -930,7 +930,7 @@ async def spa_serve(full_path: str):
         index = dist / "index.html"
         if index.is_file():
             return FileResponse(index)
-    return Response(content="Ding Yuanying Cloud Agent API is running. Build apps/web to serve the Web UI.\n", media_type="text/plain; charset=utf-8")
+    return Response(content="Trout Cloud Agent API is running. Build apps/web to serve the Web UI.\n", media_type="text/plain; charset=utf-8")
 
 
 if __name__ == "__main__":

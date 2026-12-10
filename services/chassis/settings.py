@@ -1,12 +1,12 @@
-"""丁元英云端市场大师 Agent 配置（支持 Vercel Serverless 与 Docker/云主机持久化双模式）。"""
+"""特劳特云端市场大师 Agent 配置（支持 Vercel Serverless 与 Docker/云主机持久化双模式）。"""
 
 import os
 import secrets
 from pathlib import Path
 
 IS_VERCEL = bool(os.environ.get("VERCEL", "").strip()) or bool(os.environ.get("VERCEL_ENV", "").strip())
-_DEFAULT_HOME = Path("/tmp/dingyuanying") if IS_VERCEL else (Path.home() / ".dingyuanying")
-DING_HOME = Path(os.environ.get("DING_HOME", _DEFAULT_HOME)).expanduser()
+_DEFAULT_HOME = Path("/tmp/trout") if IS_VERCEL else (Path.home() / ".trout")
+TROUT_HOME = Path(os.environ.get("TROUT_HOME", _DEFAULT_HOME)).expanduser()
 
 
 def _load_env_file(path: Path) -> None:
@@ -25,7 +25,7 @@ def _first_env(*names: str) -> str:
 
 
 def _load_or_create_secret(home: Path) -> str:
-    if env_secret := os.environ.get("DING_SECRET_KEY", "").strip():
+    if env_secret := os.environ.get("TROUT_SECRET_KEY", "").strip():
         return env_secret
     secret_file = home / ".secret"
     if secret_file.is_file():
@@ -38,35 +38,35 @@ def _load_or_create_secret(home: Path) -> str:
     return token
 
 
-DING_HOME.mkdir(parents=True, exist_ok=True)
-(DING_HOME / "logs").mkdir(parents=True, exist_ok=True)
-_load_env_file(DING_HOME / ".env")
+TROUT_HOME.mkdir(parents=True, exist_ok=True)
+(TROUT_HOME / "logs").mkdir(parents=True, exist_ok=True)
+_load_env_file(TROUT_HOME / ".env")
 
-HOST = os.environ.get("DING_HOST", "0.0.0.0")
-PORT = int(os.environ.get("DING_PORT", "8080"))
-SECRET_KEY = _load_or_create_secret(DING_HOME)
+HOST = os.environ.get("TROUT_HOST", "0.0.0.0")
+PORT = int(os.environ.get("TROUT_PORT", "8080"))
+SECRET_KEY = _load_or_create_secret(TROUT_HOME)
 CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
-BRIDGE_SECRET = os.environ.get("DING_BRIDGE_SECRET", "").strip()
-OPEN_ACCESS = os.environ.get("DING_OPEN_ACCESS", "1").strip().lower() not in {"0", "false", "no", "off"}
+BRIDGE_SECRET = os.environ.get("TROUT_BRIDGE_SECRET", "").strip()
+OPEN_ACCESS = os.environ.get("TROUT_OPEN_ACCESS", "1").strip().lower() not in {"0", "false", "no", "off"}
 ALLOWED_ORIGINS = tuple(
-    v.strip() for v in os.environ.get("DING_ALLOWED_ORIGINS", "").split(",") if v.strip()
+    v.strip() for v in os.environ.get("TROUT_ALLOWED_ORIGINS", "").split(",") if v.strip()
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WEB_DIST_DIR = Path(os.environ.get("DING_WEB_DIST", REPO_ROOT / "apps" / "web" / "dist")).expanduser()
-DEFAULT_SOUL = REPO_ROOT / "assets" / "dingyuanying" / "SOUL.md"
-SOUL_PATH = Path(os.environ.get("DING_SOUL", DEFAULT_SOUL)).expanduser()
-DATA_DIR = Path(os.environ.get("DING_DATA", DING_HOME / "data")).expanduser()
+WEB_DIST_DIR = Path(os.environ.get("TROUT_WEB_DIST", REPO_ROOT / "apps" / "web" / "dist")).expanduser()
+DEFAULT_SOUL = REPO_ROOT / "assets" / "trout" / "SOUL.md"
+SOUL_PATH = Path(os.environ.get("TROUT_SOUL", DEFAULT_SOUL)).expanduser()
+DATA_DIR = Path(os.environ.get("TROUT_DATA", TROUT_HOME / "data")).expanduser()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DATA_DIR / "dingyuanying.db"
-RUN_LOG_PATH = Path(os.environ.get("DING_RUN_LOG", DING_HOME / "logs/runs.jsonl")).expanduser()
-EVENT_LOG_PATH = Path(os.environ.get("DING_EVENT_LOG", DING_HOME / "logs/events.jsonl")).expanduser()
+DB_PATH = DATA_DIR / "trout.db"
+RUN_LOG_PATH = Path(os.environ.get("TROUT_RUN_LOG", TROUT_HOME / "logs/runs.jsonl")).expanduser()
+EVENT_LOG_PATH = Path(os.environ.get("TROUT_EVENT_LOG", TROUT_HOME / "logs/events.jsonl")).expanduser()
 
-MAX_SECONDS = max(45, int(os.environ.get("DING_MAX_SECONDS", "240")))
-MAX_TOOL_ROUNDS = int(os.environ.get("DING_MAX_TOOL_ROUNDS", "16"))
-TOOL_TIMEOUT = int(os.environ.get("DING_TOOL_TIMEOUT", "45"))
-MAX_CONCURRENT_RUNS = int(os.environ.get("DING_MAX_RUNS", "8"))
-PROXY_URL = _first_env("DING_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY")
+MAX_SECONDS = max(45, int(os.environ.get("TROUT_MAX_SECONDS", "240")))
+MAX_TOOL_ROUNDS = int(os.environ.get("TROUT_MAX_TOOL_ROUNDS", "16"))
+TOOL_TIMEOUT = int(os.environ.get("TROUT_TOOL_TIMEOUT", "45"))
+MAX_CONCURRENT_RUNS = int(os.environ.get("TROUT_MAX_RUNS", "8"))
+PROXY_URL = _first_env("TROUT_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY")
 TAVILY_KEY = _first_env("TAVILY_API_KEY")
 
 PROVIDERS = {

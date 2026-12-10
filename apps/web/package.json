@@ -1,8 +1,8 @@
 {
-  "name": "dingyuanying-web",
+  "name": "trout-web",
   "version": "1.0.0",
   "private": true,
-  "description": "丁元英 · 市场规律与增长策略大师云端 Web 工作台",
+  "description": "特劳特 · 定位与营销大师云端 Web 工作台",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,4 +1,4 @@
-"""丁元英云端专属安全工具集（零宿主机 shell/文件暴露，带 SSRF 防护与用户隔离）。"""
+"""特劳特云端专属安全工具集（零宿主机 shell/文件暴露，带 SSRF 防护与用户隔离）。"""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def proxy_client() -> httpx.AsyncClient:
             proxy=settings.PROXY_URL or None,
             timeout=httpx.Timeout(25.0, connect=8.0),
             follow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (DingYuanying-Cloud-Agent/1.0)"},
+            headers={"User-Agent": "Mozilla/5.0 (Trout-Cloud-Agent/1.0)"},
         )
     return _proxy_client
 

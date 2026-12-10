@@ -304,7 +304,7 @@ export function InboxView({ client, onOpenSession, onRefreshBadge }) {
       </div>
       <div className="inbox-grid">
         <div className="inbox-list">
-          {items.length === 0 ? <div className="wp-empty">暂无成果。可在「情报雷达」生成简报或对话中让丁元英投递报告。</div> : items.map((item) => (
+          {items.length === 0 ? <div className="wp-empty">暂无成果。可在「情报雷达」生成简报或对话中让特劳特投递报告。</div> : items.map((item) => (
             <div key={item.id} className={`card clickable ${selected?.id === item.id ? "active" : ""} ${item.unread ? "unread" : ""}`} onClick={() => void openItem(item)}>
               <div className="card-row">
                 <strong>{item.unread ? "● " : ""}{item.title}</strong>
@@ -458,7 +458,7 @@ export function SettingsView({ client, user, health, theme, onThemeChange, onUpd
   return (
     <div className="panel-view">
       <div className="panel-head">
-        <div><h2>云端设置中心</h2><p>管理品牌语境、三层安检违禁词、云端模型 API Key、丁元英人设与团队角色。</p></div>
+        <div><h2>云端设置中心</h2><p>管理品牌语境、三层安检违禁词、云端模型 API Key、特劳特人设与团队角色。</p></div>
         {notice ? <span className="badge ok">{notice}</span> : null}
       </div>
 
@@ -521,7 +521,7 @@ export function SettingsView({ client, user, health, theme, onThemeChange, onUpd
 
       <div className="card stack">
         <div className="card-row">
-          <h3>丁元英人设准则（SOUL.md）</h3>
+          <h3>特劳特人设准则（SOUL.md）</h3>
           <div className="send-group">
             <select value={theme} onChange={(e) => onThemeChange(e.target.value)}>
               <option value="light">浅色主题</option>

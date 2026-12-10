@@ -5,7 +5,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "includeFiles": "{services/chassis/**,assets/dingyuanying/**}"
+      "includeFiles": "{services/chassis/**,assets/trout/**}"
     }
   },
   "rewrites": [

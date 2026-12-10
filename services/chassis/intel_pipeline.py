@@ -1,4 +1,4 @@
-"""丁元英确定性情报管线：采集 → 规整去重 → 相关性过滤 → 解读 → 三层安检 → 分级推送/晨报。"""
+"""特劳特确定性情报管线：采集 → 规整去重 → 相关性过滤 → 解读 → 三层安检 → 分级推送/晨报。"""
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ async def _interpret_item(client: httpx.AsyncClient, title: str, content: str, u
                 pass
             async def _collect(t):
                 parts.append(t)
-            await stream_turn(client, cfg, "你是丁元英情报分析师，严格忠实原文事实。", [{"role": "user", "content": prompt}], [], _noop, _collect)
+            await stream_turn(client, cfg, "你是特劳特情报分析师，严格忠实原文事实。", [{"role": "user", "content": prompt}], [], _noop, _collect)
             out = "".join(parts).strip()
             summary = (re.search(r"摘要[：:]\s*(.+)", out) or [None, ""])[1].strip()
             so_what = (re.search(r"与我何干[：:]\s*(.+)", out) or [None, ""])[1].strip()
@@ -223,7 +223,7 @@ def format_morning_brief(insights: list[dict[str, Any]] | None = None) -> str:
     items = insights if insights is not None else list_intel_insights(review_status="published", limit=10)
     if not items:
         return "暂无已过安检的市场情报。"
-    lines = [f"# 丁元英市场情报简报（{datetime.date.today().isoformat()}）", ""]
+    lines = [f"# 特劳特市场情报简报（{datetime.date.today().isoformat()}）", ""]
     for idx, ins in enumerate(items[:10], 1):
         badge = {"alert": "🔴 快讯", "daily": "🔵 日报", "weekly": "⚪ 周报"}.get(ins.get("severity", "daily"), "🔵 日报")
         lines.append(f"## {idx}. {badge} {ins['item_title']}")

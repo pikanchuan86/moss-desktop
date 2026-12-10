@@ -1,4 +1,4 @@
-"""丁元英营销技能库（SKILL.md 自动发现与 /斜杠命令解析）。"""
+"""特劳特营销技能库（SKILL.md 自动发现与 /斜杠命令解析）。"""
 
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ def _parse_skill(path: Path, source: str) -> dict[str, Any] | None:
 
 def discover_skills() -> list[dict[str, Any]]:
     roots = (
-        (settings.DING_HOME / "skills", "custom"),
-        (settings.REPO_ROOT / "assets" / "dingyuanying" / "skills", "builtin"),
+        (settings.TROUT_HOME / "skills", "custom"),
+        (settings.REPO_ROOT / "assets" / "trout" / "skills", "builtin"),
     )
     seen: dict[str, dict[str, Any]] = {}
     for root, source in roots:

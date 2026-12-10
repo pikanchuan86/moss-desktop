@@ -10,16 +10,16 @@ RUN npm run build
 FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    DING_HOME=/data \
-    DING_HOST=0.0.0.0 \
-    DING_PORT=8080
+    TROUT_HOME=/data \
+    TROUT_HOST=0.0.0.0 \
+    TROUT_PORT=8080
 
 WORKDIR /app
 COPY services/chassis/requirements.txt ./services/chassis/requirements.txt
 RUN pip install --no-cache-dir -r services/chassis/requirements.txt
 
 COPY services/chassis ./services/chassis
-COPY assets/dingyuanying ./assets/dingyuanying
+COPY assets/trout ./assets/trout
 COPY --from=web-builder /build/apps/web/dist ./apps/web/dist
 
 RUN mkdir -p /data

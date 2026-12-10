@@ -1,11 +1,11 @@
-"""Vercel Python FastAPI entry point for 丁元英 (Ding Yuanying) Cloud Agent.
+"""Vercel Python FastAPI entry point for 特劳特 (Trout) Cloud Agent.
 
 Supports two modes automatically:
-1. Upstream Tunnel Bridge Mode (when DING_UPSTREAM_URL is set):
+1. Upstream Tunnel Bridge Mode (when TROUT_UPSTREAM_URL is set):
    Stream-proxies /api/* and /health to the user's persistent local backend
-   (with strict X-Ding-Bridge-Secret header), enabling zero-cost local oMLX
-   qwen4-35b-a3b inference + persistent SQLite storage behind dingyuanying.vercel.app.
-2. Standalone Serverless Mode (when DING_UPSTREAM_URL is empty):
+   (with strict X-Trout-Bridge-Secret header), enabling zero-cost local oMLX
+   qwen4-35b-a3b inference + persistent SQLite storage behind trout.vercel.app.
+2. Standalone Serverless Mode (when TROUT_UPSTREAM_URL is empty):
    Mounts the FastAPI app directly inside Vercel Serverless with /tmp storage.
 """
 
@@ -58,11 +58,11 @@ class _VercelPathRestore:
         await self._app(scope, receive, send)
 
 
-app = FastAPI(title="Ding Yuanying Vercel Entrypoint", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Trout Vercel Entrypoint", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(_VercelPathRestore)
 
-_UPSTREAM = os.environ.get("DING_UPSTREAM_URL", "").strip().rstrip("/")
-_BRIDGE_SECRET = os.environ.get("DING_BRIDGE_SECRET", "").strip()
+_UPSTREAM = os.environ.get("TROUT_UPSTREAM_URL", "").strip().rstrip("/")
+_BRIDGE_SECRET = os.environ.get("TROUT_BRIDGE_SECRET", "").strip()
 
 if _UPSTREAM:
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
@@ -77,7 +77,7 @@ if _UPSTREAM:
         }
         fwd_headers["X-Forwarded-Proto"] = "https"
         if _BRIDGE_SECRET:
-            fwd_headers["X-Ding-Bridge-Secret"] = _BRIDGE_SECRET
+            fwd_headers["X-Trout-Bridge-Secret"] = _BRIDGE_SECRET
 
         body = await request.body()
         client = httpx.AsyncClient(
@@ -89,7 +89,7 @@ if _UPSTREAM:
             upstream_resp = await client.send(req, stream=True)
         except Exception:
             await client.aclose()
-            return JSONResponse({"error": "本机丁元英推理节点暂未在线，请确认 MacBook 与隧道已启动。"}, status_code=502)
+            return JSONResponse({"error": "本机特劳特推理节点暂未在线，请确认 MacBook 与隧道已启动。"}, status_code=502)
 
         resp_headers = []
         for k, v in upstream_resp.headers.multi_items():

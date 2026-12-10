@@ -175,7 +175,7 @@ async def _stream_anthropic(client, cfg, system, messages, tools, on_thinking, o
         payload["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     headers = {
         "x-api-key": cfg["key"], "Authorization": f"Bearer {cfg['key']}",
-        "anthropic-version": "2023-06-01", "Content-Type": "application/json", "User-Agent": "dingyuanying-cloud/1.0",
+        "anthropic-version": "2023-06-01", "Content-Type": "application/json", "User-Agent": "trout-cloud/1.0",
     }
     result, blocks = TurnResult(), {}
     async with client.stream("POST", cfg["base"].rstrip("/") + "/v1/messages", json=payload, headers=headers) as resp:
