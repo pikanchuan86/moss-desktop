@@ -195,7 +195,7 @@ export default function App() {
   }
 
   const slashMatch = input.match(/^\/([^\s]*)$/);
-  const matchedSkills = slashMatch ? skills.filter((s) => s.name.toLowerCase().includes(slashMatch[1].toLowerCase())).slice(0, 6) : [];
+  const matchedSkills = slashMatch ? skills.filter((s) => s.name.toLowerCase().includes(slashMatch[1].toLowerCase())).slice(0, 8) : [];
   const lastAssistantId = [...messages].reverse().find((m) => m.role === "assistant")?.id;
 
   if (booting && !user) {
@@ -334,9 +334,9 @@ export default function App() {
                 {messages.length === 0 ? (
                   <div className="empty">
                     <h1>今天要攻克哪个市场问题？</h1>
-                    <p>输入 <code>/</code> 调出 7 大实战技能（借势营销、主角破局、竞品拆解、爆款文案、舆情研判等），或粘贴海报/数据图直接分析。</p>
+                    <p>输入 <code>/</code> 调出 8 大实战技能（借势营销、主角破局、人群心智、爆款文案、竞品拆解、舆情研判等），或粘贴海报/数据图直接分析。</p>
                     <div className="quick-chips">
-                      {skills.slice(0, 6).map((s) => (
+                      {skills.slice(0, 8).map((s) => (
                         <button key={s.name} type="button" className="btn" onClick={() => setInput(`/${s.name} `)}>/{s.name}</button>
                       ))}
                       <button type="button" className="btn" onClick={() => switchView("intel")}>📡 打开情报雷达</button>

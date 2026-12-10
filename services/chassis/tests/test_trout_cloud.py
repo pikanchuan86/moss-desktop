@@ -242,6 +242,12 @@ class TestTroutCloud(unittest.IsolatedAsyncioTestCase):
             self.assertIn("创意绝对化", ks_js)
             ks_zj = await tools.knowledge_search("三段式报价")
             self.assertIn("稀缺门槛计价", ks_zj)
+            ks_crowd = await tools.knowledge_search("宝妈心智")
+            self.assertIn("权力货币", ks_crowd)
+            ks_bp = await tools.knowledge_search("少女峰")
+            self.assertIn("甲方砍价三信号", ks_bp)
+            ks_pr = await tools.knowledge_search("粗糙打败精美")
+            self.assertIn("舆论三原色", ks_pr)
             self.assertTrue(len(ctrl.citations) >= 1)
             with self.assertRaises(tools.ToolError):
                 await tools.report_draft("测试稿", "我们是世界第一的绝对领先方案")
@@ -253,9 +259,9 @@ class TestTroutCloud(unittest.IsolatedAsyncioTestCase):
         finally:
             run_control.CURRENT_RUN.reset(tok)
 
-        # 内置 7 个营销技能全部可发现且 /竞品拆解 /借势营销 /主角破局 可正确解析
+        # 内置 8 个营销技能全部可发现且 /竞品拆解 /借势营销 /主角破局 /人群心智 可正确解析
         found = {s["name"] for s in skills.discover_skills()}
-        for expected in ("竞品拆解", "舆情研判", "营销策略", "爆款文案", "周报复盘", "借势营销", "主角破局"):
+        for expected in ("竞品拆解", "舆情研判", "营销策略", "爆款文案", "周报复盘", "借势营销", "主角破局", "人群心智"):
             self.assertIn(expected, found)
         sk, cleaned = skills.resolve_slash_skill("/竞品拆解 分析 AlphaCloud 定价策略")
         self.assertIsNotNone(sk)
@@ -265,6 +271,10 @@ class TestTroutCloud(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(sk2)
         self.assertEqual(sk2["name"], "借势营销")
         self.assertEqual(cleaned2, "新品饮料暑期怎么破圈")
+        sk3, cleaned3 = skills.resolve_slash_skill("/人群心智 宝妈和下沉市场怎么定价与写钩子")
+        self.assertIsNotNone(sk3)
+        self.assertEqual(sk3["name"], "人群心智")
+        self.assertEqual(cleaned3, "宝妈和下沉市场怎么定价与写钩子")
 
     async def test_05_steer_and_scheduler_intel_execution(self) -> None:
         """运行中 steer 实时纠偏队列 + 定时任务执行并投递收件箱。"""
