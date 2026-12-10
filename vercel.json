@@ -9,8 +9,8 @@
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.py" },
-    { "source": "/health", "destination": "/api/index.py" },
+    { "source": "/api/(.*)", "destination": "/api/index.py?__vpath=/api/$1" },
+    { "source": "/health", "destination": "/api/index.py?__vpath=/health" },
     { "source": "/((?!assets/|api/).*)", "destination": "/index.html" }
   ]
 }
