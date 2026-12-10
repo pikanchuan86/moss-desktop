@@ -1,0 +1,27 @@
+services:
+  dingyuanying:
+    build: .
+    container_name: dingyuanying-cloud-agent
+    restart: unless-stopped
+    ports:
+      - "${DING_PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      DING_HOME: /data
+      DING_HOST: 0.0.0.0
+      DING_PORT: 8080
+      DING_SECRET_KEY: ${DING_SECRET_KEY:-}
+      DING_ALLOWED_ORIGINS: ${DING_ALLOWED_ORIGINS:-https://dingyuanying.vercel.app}
+      CRON_SECRET: ${CRON_SECRET:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-5}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      KIMI_API_KEY: ${KIMI_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      DING_PROXY_URL: ${DING_PROXY_URL:-}

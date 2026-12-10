@@ -4,7 +4,7 @@ import json
 import threading
 from contextlib import suppress
 
-from settings import EVENT_LOG_PATH, RUN_LOG_PATH
+import settings
 
 _LOCK = threading.Lock()
 
@@ -17,11 +17,11 @@ def _append(path, item: dict) -> None:
 
 
 def append_run_log(item: dict) -> None:
-    _append(RUN_LOG_PATH, item)
+    _append(settings.RUN_LOG_PATH, item)
 
 
 def append_event_log(item: dict) -> None:
-    _append(EVENT_LOG_PATH, item)
+    _append(settings.EVENT_LOG_PATH, item)
 
 
 def _tail_jsonl(path, limit: int) -> list:
@@ -37,8 +37,8 @@ def _tail_jsonl(path, limit: int) -> list:
 
 
 def recent_runs(limit: int) -> list:
-    return _tail_jsonl(RUN_LOG_PATH, max(1, min(500, limit)))
+    return _tail_jsonl(settings.RUN_LOG_PATH, max(1, min(500, limit)))
 
 
 def recent_events(limit: int) -> list:
-    return _tail_jsonl(EVENT_LOG_PATH, max(1, min(10000, limit)))
+    return _tail_jsonl(settings.EVENT_LOG_PATH, max(1, min(10000, limit)))

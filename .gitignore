@@ -5,9 +5,15 @@ __pycache__/
 .env
 *.log
 node_modules/
+apps/web/dist/
+apps/web/node_modules/
 apps/desktop/dist/
 apps/desktop/release/
+apps/desktop/node_modules/
 .moss-local/
+.dingyuanying/
+.vercel/
+data/
 *.dmg
 .idea/
 .vscode/

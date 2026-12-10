@@ -1,4 +1,4 @@
-"""桌面状态层:SQLite 实现 sessions/messages/runs/memory/schedules/inbox。"""
+"""丁元英云端状态层：多用户严格隔离的 SQLite 状态库（含用户/会话/记忆/知识库/竞品/情报/值班/收件箱）。"""
 
 from __future__ import annotations
 
@@ -11,67 +11,130 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from settings import DB_PATH
+import settings
 
 _LOCK = threading.Lock()
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
-  title TEXT NOT NULL DEFAULT '新对话',
+  user_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '新营销任务',
   summary TEXT NOT NULL DEFAULT '',
-  working_dir TEXT NOT NULL DEFAULT '',
   pinned INTEGER NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,
-  permission_mode TEXT NOT NULL DEFAULT '',
-  provider TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT 'auto',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
   role TEXT NOT NULL,
   content TEXT NOT NULL,
   thinking TEXT NOT NULL DEFAULT '',
   tools_json TEXT NOT NULL DEFAULT '[]',
   attachments_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL,
-  FOREIGN KEY(session_id) REFERENCES sessions(id)
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
   status TEXT NOT NULL,
   provider TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER,
   error TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  FOREIGN KEY(session_id) REFERENCES sessions(id)
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memory (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
   kind TEXT NOT NULL DEFAULT 'note',
   content TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS harness_threads (
-  session_id TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  thread_id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS knowledge_items (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL DEFAULT 'methodology',
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'draft',
+  author_id TEXT NOT NULL DEFAULT '',
+  approved_by TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY(session_id, provider),
-  FOREIGN KEY(session_id) REFERENCES sessions(id)
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS competitors (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  category TEXT NOT NULL DEFAULT '',
+  website TEXT NOT NULL DEFAULT '',
+  positioning TEXT NOT NULL DEFAULT '',
+  strengths TEXT NOT NULL DEFAULT '',
+  weaknesses TEXT NOT NULL DEFAULT '',
+  watch_points TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sources (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'rss',
+  url TEXT NOT NULL,
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  health TEXT NOT NULL DEFAULT 'unknown',
+  last_ok_at TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intel_items (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL DEFAULT '',
+  source_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL UNIQUE,
+  published_at TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intel_insights (
+  id TEXT PRIMARY KEY,
+  intel_id TEXT NOT NULL,
+  relevance_score INTEGER NOT NULL DEFAULT 50,
+  severity TEXT NOT NULL DEFAULT 'daily',
+  summary TEXT NOT NULL,
+  so_what TEXT NOT NULL DEFAULT '',
+  actions_json TEXT NOT NULL DEFAULT '[]',
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  gate_status TEXT NOT NULL DEFAULT 'passed',
+  gate_report_json TEXT NOT NULL DEFAULT '{}',
+  review_status TEXT NOT NULL DEFAULT 'published',
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
+  job_type TEXT NOT NULL DEFAULT 'chat',
   provider TEXT NOT NULL DEFAULT 'auto',
-  working_dir TEXT NOT NULL DEFAULT '',
   interval_minutes INTEGER NOT NULL DEFAULT 0,
   daily_time TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -84,29 +147,56 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 CREATE TABLE IF NOT EXISTS inbox_items (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'report',
   schedule_id TEXT NOT NULL DEFAULT '',
   session_id TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL,
   summary TEXT NOT NULL DEFAULT '',
   content TEXT NOT NULL DEFAULT '',
+  citations_json TEXT NOT NULL DEFAULT '[]',
   unread INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 """
 
-_MIGRATIONS = {
-    "sessions": (
-        ("working_dir", "TEXT NOT NULL DEFAULT ''"),
-        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-        ("archived", "INTEGER NOT NULL DEFAULT 0"),
-        ("permission_mode", "TEXT NOT NULL DEFAULT ''"),
-        ("provider", "TEXT NOT NULL DEFAULT ''"),
+_DEFAULT_KNOWLEDGE = (
+    (
+        "methodology",
+        "STP 定位与差异化价值主张框架",
+        "做任何市场策略前必须先回答四问：\n"
+        "1. Segmentation（细分）：谁是真正愿意付费/转化的高潜人群？\n"
+        "2. Targeting（目标）：现阶段只打哪一个最痛的切口，放弃哪些伪需求？\n"
+        "3. Positioning（定位）：相对头号竞品，我们唯一的不可替代差异点是什么？\n"
+        "4. Proof（信任状）：有什么可验证的数据、案例或体验证明这个差异点是真的？",
+        "丁元英内置营销方法论",
+        ["定位", "STP", "策略", "差异化"],
     ),
-    "messages": (
-        ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
-        ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "sop",
+        "竞品拆解五维分析 SOP",
+        "拆解竞品绝不能只抄功能清单，必须输出五维结论：\n"
+        "1. 流量来源与获客漏斗（内容/投放/渠道/裂变占比）；\n"
+        "2. 核心卖点与话术演变（近 90 天主推心智变化）；\n"
+        "3. 定价与商业化钩子（首单/会员/复购设计）；\n"
+        "4. 用户真实槽点与差评聚类（可切入的反击点）；\n"
+        "5. So What（与我何干）：建议我方在 2 周内落地的 2–3 个具体动作。",
+        "丁元英内置营销 SOP",
+        ["竞品", "拆解", "增长", "SOP"],
     ),
-}
+    (
+        "sop",
+        "爆款内容与投放素材黄金结构",
+        "前 3 秒/首句决定 80% 完播与点击：\n"
+        "- Hook（痛点反差/反常识结论/具体数字场景）→\n"
+        "- Proof（真实案例/对比实测/数据截图，杜绝空洞形容词）→\n"
+        "- Mechanism（一句话讲清为什么有效）→\n"
+        "- CTA（低门槛单一行动号召）。\n"
+        "发布前必须过三层安检：事实可溯源、数字一致、无广告法极限词。",
+        "丁元英内置内容规范",
+        ["文案", "内容", "转化", "投放"],
+    ),
+)
 
 
 def _utc() -> str:
@@ -114,8 +204,8 @@ def _utc() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(settings.DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -132,203 +222,236 @@ def _db(commit: bool = False):
             conn.close()
 
 
-def _parse_json_list(raw: Any) -> list[dict[str, Any]]:
-    if isinstance(raw, list):
-        return [t for t in raw if isinstance(t, dict)]
+def _parse_json(raw: Any, default):
+    if isinstance(raw, type(default)):
+        return raw
     if isinstance(raw, str) and raw.strip():
         try:
             data = json.loads(raw)
-            if isinstance(data, list):
-                return [t for t in data if isinstance(t, dict)]
+            if isinstance(data, type(default)):
+                return data
         except Exception:
-            return []
-    return []
+            return default
+    return default
+
+
+def init_db() -> None:
+    with _db(commit=True) as conn:
+        conn.executescript(_SCHEMA)
+        count = conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
+        if count == 0:
+            now = _utc()
+            for cat, title, content, source, tags in _DEFAULT_KNOWLEDGE:
+                conn.execute(
+                    "INSERT INTO knowledge_items(id, category, title, content, source, tags_json, status, author_id, approved_by, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,'approved','system','system',?,?)",
+                    (str(uuid.uuid4()), cat, title, content, source, json.dumps(tags, ensure_ascii=False), now, now),
+                )
+
+
+# ---------------------------------------------------------------- Users
+
+
+def user_count() -> int:
+    with _db() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+
+def create_user(email: str, name: str, password_hash: str, role: str = "member") -> dict[str, Any]:
+    now = _utc()
+    uid = str(uuid.uuid4())
+    clean_email = email.strip().lower()
+    clean_name = name.strip() or clean_email.split("@")[0]
+    with _db(commit=True) as conn:
+        conn.execute(
+            "INSERT INTO users(id, email, name, role, password_hash, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (uid, clean_email, clean_name, role, password_hash, now, now),
+        )
+        row = conn.execute("SELECT id, email, name, role, created_at, updated_at FROM users WHERE id=?", (uid,)).fetchone()
+        return dict(row)
+
+
+def get_user_by_email(email: str) -> dict[str, Any] | None:
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email=?", (email.strip().lower(),)).fetchone()
+        return dict(row) if row else None
+
+
+def get_user(user_id: str) -> dict[str, Any] | None:
+    with _db() as conn:
+        row = conn.execute("SELECT id, email, name, role, created_at, updated_at FROM users WHERE id=?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_users() -> list[dict[str, Any]]:
+    with _db() as conn:
+        rows = conn.execute("SELECT id, email, name, role, created_at, updated_at FROM users ORDER BY created_at ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_user_role(user_id: str, role: str) -> dict[str, Any] | None:
+    if role not in {"member", "editor", "admin"}:
+        raise ValueError("角色必须为 member / editor / admin")
+    with _db(commit=True) as conn:
+        conn.execute("UPDATE users SET role=?, updated_at=? WHERE id=?", (role, _utc(), user_id))
+        row = conn.execute("SELECT id, email, name, role, created_at, updated_at FROM users WHERE id=?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
+# ---------------------------------------------------------------- Sessions & Messages (user-scoped!)
 
 
 def _session_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     item["pinned"] = bool(item.get("pinned", 0))
     item["archived"] = bool(item.get("archived", 0))
-    item["workingDir"] = item.get("working_dir") or ""
-    item["permissionMode"] = item.get("permission_mode") or ""
     return item
 
 
 def _msg_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
-    item["tools"] = _parse_json_list(item.pop("tools_json", "[]"))
-    item["attachments"] = _parse_json_list(item.pop("attachments_json", "[]"))
+    item["tools"] = _parse_json(item.pop("tools_json", "[]"), [])
+    item["attachments"] = _parse_json(item.pop("attachments_json", "[]"), [])
+    item["citations"] = _parse_json(item.pop("citations_json", "[]"), [])
     return item
 
 
-def init_db() -> None:
-    with _db(commit=True) as conn:
-        conn.executescript(_SCHEMA)
-        for table, additions in _MIGRATIONS.items():
-            cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            for col, col_def in additions:
-                if col not in cols:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
-
-
-def list_sessions(limit: int = 100, *, query: str = "", include_archived: bool = False) -> list[dict[str, Any]]:
-    clauses, params = [], []
+def list_sessions(user_id: str, limit: int = 100, *, query: str = "", include_archived: bool = False) -> list[dict[str, Any]]:
+    clauses, params = ["user_id = ?"], [user_id]
     if not include_archived:
         clauses.append("archived = 0")
     if query.strip():
-        clauses.append("(title LIKE ? OR summary LIKE ? OR working_dir LIKE ?)")
+        clauses.append("(title LIKE ? OR summary LIKE ?)")
         like = f"%{query.strip()}%"
-        params.extend([like, like, like])
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([like, like])
     params.append(max(1, min(300, limit)))
     with _db() as conn:
         rows = conn.execute(
-            f"SELECT id, title, summary, working_dir, pinned, archived, permission_mode, provider, created_at, updated_at "
-            f"FROM sessions {where} ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+            f"SELECT * FROM sessions WHERE {' AND '.join(clauses)} ORDER BY pinned DESC, updated_at DESC LIMIT ?",
             params,
         ).fetchall()
         return [_session_row(r) for r in rows]
 
 
-def create_session(title: str = "新对话", *, working_dir: str = "", permission_mode: str = "", provider: str = "") -> dict[str, Any]:
+def create_session(user_id: str, title: str = "新营销任务", *, provider: str = "auto") -> dict[str, Any]:
     now = _utc()
     sid = str(uuid.uuid4())
-    cleaned = title.strip() or "新对话"
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO sessions(id, title, summary, working_dir, pinned, archived, permission_mode, provider, created_at, updated_at) "
-            "VALUES (?,?,?,?,0,0,?,?,?,?)",
-            (sid, cleaned, "", working_dir.strip(), permission_mode.strip(), provider.strip(), now, now),
+            "INSERT INTO sessions(id, user_id, title, summary, pinned, archived, provider, created_at, updated_at) VALUES (?,?,?,?,0,0,?,?,?)",
+            (sid, user_id, title.strip() or "新营销任务", "", provider.strip() or "auto", now, now),
         )
-        row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-        return _session_row(row)
+        return _session_row(conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
 
 
-def get_session(session_id: str) -> dict[str, Any] | None:
+def get_session(user_id: str, session_id: str) -> dict[str, Any] | None:
     with _db() as conn:
-        row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        row = conn.execute("SELECT * FROM sessions WHERE id=? AND user_id=?", (session_id, user_id)).fetchone()
         return _session_row(row) if row else None
 
 
-def update_session(session_id: str, **fields: Any) -> dict[str, Any] | None:
+def update_session(user_id: str, session_id: str, **fields: Any) -> dict[str, Any] | None:
     mapping = {
-        "title": ("title", lambda v: str(v or "").strip() or "新对话"),
+        "title": ("title", lambda v: str(v or "").strip() or "新营销任务"),
         "summary": ("summary", lambda v: str(v or "")),
-        "working_dir": ("working_dir", lambda v: str(v or "").strip()),
-        "workingDir": ("working_dir", lambda v: str(v or "").strip()),
         "pinned": ("pinned", lambda v: 1 if v else 0),
         "archived": ("archived", lambda v: 1 if v else 0),
-        "permission_mode": ("permission_mode", lambda v: str(v or "").strip()),
-        "permissionMode": ("permission_mode", lambda v: str(v or "").strip()),
-        "provider": ("provider", lambda v: str(v or "").strip()),
+        "provider": ("provider", lambda v: str(v or "").strip() or "auto"),
     }
     updates, params = [], []
-    for key, val in fields.items():
-        if key in mapping and val is not None:
-            col, conv = mapping[key]
+    for k, v in fields.items():
+        if k in mapping and v is not None:
+            col, conv = mapping[k]
             updates.append(f"{col}=?")
-            params.append(conv(val))
+            params.append(conv(v))
     if not updates:
-        return get_session(session_id)
+        return get_session(user_id, session_id)
     updates.append("updated_at=?")
-    params.extend([_utc(), session_id])
+    params.extend([_utc(), session_id, user_id])
     with _db(commit=True) as conn:
-        conn.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id=?", params)
-        row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        conn.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id=? AND user_id=?", params)
+        row = conn.execute("SELECT * FROM sessions WHERE id=? AND user_id=?", (session_id, user_id)).fetchone()
         return _session_row(row) if row else None
 
 
-def rename_session(session_id: str, title: str) -> None:
-    update_session(session_id, title=title)
-
-
-def delete_session(session_id: str) -> None:
+def delete_session(user_id: str, session_id: str) -> bool:
     with _db(commit=True) as conn:
-        for table, col in (("messages", "session_id"), ("runs", "session_id"), ("harness_threads", "session_id"), ("sessions", "id")):
-            conn.execute(f"DELETE FROM {table} WHERE {col}=?", (session_id,))
+        if not conn.execute("SELECT 1 FROM sessions WHERE id=? AND user_id=?", (session_id, user_id)).fetchone():
+            return False
+        conn.execute("DELETE FROM messages WHERE session_id=? AND user_id=?", (session_id, user_id))
+        conn.execute("DELETE FROM runs WHERE session_id=? AND user_id=?", (session_id, user_id))
+        conn.execute("DELETE FROM sessions WHERE id=? AND user_id=?", (session_id, user_id))
+        return True
 
 
-def delete_message(message_id: str) -> bool:
-    with _db(commit=True) as conn:
-        return conn.execute("DELETE FROM messages WHERE id=?", (message_id,)).rowcount > 0
-
-
-def pop_trailing_assistants(session_id: str) -> list[dict[str, Any]]:
-    """删除会话末尾连续的 assistant 消息,返回被删项。"""
-    removed: list[dict[str, Any]] = []
+def pop_trailing_assistants(user_id: str, session_id: str) -> list[dict[str, Any]]:
+    removed = []
     with _db(commit=True) as conn:
         while True:
             row = conn.execute(
-                "SELECT id, session_id, role, content, thinking, tools_json, attachments_json, created_at "
-                "FROM messages WHERE session_id=? ORDER BY created_at DESC LIMIT 1",
-                (session_id,),
+                "SELECT * FROM messages WHERE session_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1",
+                (session_id, user_id),
             ).fetchone()
             if not row or row["role"] != "assistant":
                 break
             item = _msg_row(row)
-            conn.execute("DELETE FROM messages WHERE id=?", (item["id"],))
+            conn.execute("DELETE FROM messages WHERE id=? AND user_id=?", (item["id"], user_id))
             removed.append(item)
         if removed:
-            conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (_utc(), session_id))
+            conn.execute("UPDATE sessions SET updated_at=? WHERE id=? AND user_id=?", (_utc(), session_id, user_id))
     return removed
 
 
-def list_messages(session_id: str, limit: int = 200) -> list[dict[str, Any]]:
+def list_messages(user_id: str, session_id: str, limit: int = 200) -> list[dict[str, Any]]:
     with _db() as conn:
         rows = conn.execute(
-            "SELECT id, session_id, role, content, thinking, tools_json, attachments_json, created_at FROM messages "
-            "WHERE session_id=? ORDER BY created_at ASC LIMIT ?",
-            (session_id, max(1, min(500, limit))),
+            "SELECT * FROM messages WHERE session_id=? AND user_id=? ORDER BY created_at ASC LIMIT ?",
+            (session_id, user_id, max(1, min(500, limit))),
         ).fetchall()
         return [_msg_row(r) for r in rows]
 
 
 def add_message(
-    session_id: str,
-    role: str,
-    content: str,
-    thinking: str = "",
-    tools: list[dict[str, Any]] | None = None,
-    attachments: list[dict[str, Any]] | None = None,
+    user_id: str, session_id: str, role: str, content: str,
+    thinking: str = "", tools: list[dict] | None = None, attachments: list[dict] | None = None, citations: list[dict] | None = None,
 ) -> dict[str, Any]:
+    now = _utc()
+    mid = str(uuid.uuid4())
     tool_list = [t for t in (tools or []) if isinstance(t, dict)]
     att_list = [a for a in (attachments or []) if isinstance(a, dict)]
-    now = _utc()
-    item = {
-        "id": str(uuid.uuid4()), "session_id": session_id, "role": role, "content": content,
-        "thinking": thinking or "", "tools": tool_list, "attachments": att_list, "created_at": now,
-    }
+    cit_list = [c for c in (citations or []) if isinstance(c, dict)]
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO messages(id, session_id, role, content, thinking, tools_json, attachments_json, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (item["id"], session_id, role, content, item["thinking"],
-             json.dumps(tool_list, ensure_ascii=False), json.dumps(att_list, ensure_ascii=False), now),
+            "INSERT INTO messages(id, session_id, user_id, role, content, thinking, tools_json, attachments_json, citations_json, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (mid, session_id, user_id, role, content, thinking or "",
+             json.dumps(tool_list, ensure_ascii=False), json.dumps(att_list, ensure_ascii=False),
+             json.dumps(cit_list, ensure_ascii=False), now),
         )
         title_touch = content.strip().replace("\n", " ")[:28]
         if role == "user" and title_touch:
             conn.execute(
-                "UPDATE sessions SET updated_at=?, title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?",
-                (_utc(), title_touch, session_id),
+                "UPDATE sessions SET updated_at=?, title=CASE WHEN title='新营销任务' THEN ? ELSE title END WHERE id=? AND user_id=?",
+                (_utc(), title_touch, session_id, user_id),
             )
         else:
-            conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (_utc(), session_id))
-    return item
+            conn.execute("UPDATE sessions SET updated_at=? WHERE id=? AND user_id=?", (_utc(), session_id, user_id))
+    return {"id": mid, "session_id": session_id, "user_id": user_id, "role": role, "content": content, "thinking": thinking or "", "tools": tool_list, "attachments": att_list, "citations": cit_list, "created_at": now}
 
 
-def create_run(session_id: str, provider: str, model: str) -> str:
-    run_id = str(uuid.uuid4())
+def create_run(user_id: str, session_id: str, provider: str, model: str) -> str:
+    rid = str(uuid.uuid4())
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO runs(id, session_id, status, provider, model, created_at) VALUES (?,?,?,?,?,?)",
-            (run_id, session_id, "running", provider, model, _utc()),
+            "INSERT INTO runs(id, session_id, user_id, status, provider, model, created_at) VALUES (?,?,?,?,?,?,?)",
+            (rid, session_id, user_id, "running", provider, model, _utc()),
         )
-    return run_id
+    return rid
 
 
-def get_run(run_id: str) -> dict[str, Any] | None:
+def get_run(user_id: str, run_id: str) -> dict[str, Any] | None:
     with _db() as conn:
-        row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        row = conn.execute("SELECT * FROM runs WHERE id=? AND user_id=?", (run_id, user_id)).fetchone()
         return dict(row) if row else None
 
 
@@ -337,182 +460,372 @@ def finish_run(run_id: str, status: str, duration_ms: int | None = None, error: 
         conn.execute("UPDATE runs SET status=?, duration_ms=?, error=? WHERE id=?", (status, duration_ms, error[:500], run_id))
 
 
-def list_memory(limit: int = 50, *, query: str = "", kind: str = "") -> list[dict[str, Any]]:
-    clauses, params = [], []
+def session_message_counts(user_id: str, session_ids: list[str]) -> dict[str, int]:
+    if not session_ids:
+        return {}
+    with _db() as conn:
+        qm = ",".join("?" for _ in session_ids)
+        rows = conn.execute(
+            f"SELECT session_id, COUNT(*) AS n FROM messages WHERE user_id=? AND session_id IN ({qm}) GROUP BY session_id",
+            [user_id, *session_ids],
+        ).fetchall()
+        return {r["session_id"]: int(r["n"]) for r in rows}
+
+
+# ---------------------------------------------------------------- Memory (strict user namespace!)
+
+
+def list_memory(user_id: str, limit: int = 80, *, query: str = "", kind: str = "") -> list[dict[str, Any]]:
+    clauses, params = ["user_id = ?"], [user_id]
     if kind.strip():
         clauses.append("kind = ?")
         params.append(kind.strip())
     if query.strip():
         clauses.append("content LIKE ?")
         params.append(f"%{query.strip()}%")
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(max(1, min(300, limit)))
     with _db() as conn:
         rows = conn.execute(
-            f"SELECT id, kind, content, created_at, updated_at FROM memory {where} ORDER BY updated_at DESC LIMIT ?",
+            f"SELECT id, user_id, kind, content, created_at, updated_at FROM memory WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?",
             params,
         ).fetchall()
         return [dict(r) for r in rows]
 
 
-def upsert_memory(content: str, kind: str = "note") -> dict[str, Any]:
+def upsert_memory(user_id: str, content: str, kind: str = "note") -> dict[str, Any]:
     cleaned = content.strip()
     now = _utc()
     with _db(commit=True) as conn:
-        existing = conn.execute("SELECT id, kind, content, created_at, updated_at FROM memory WHERE content=?", (cleaned,)).fetchone()
+        existing = conn.execute("SELECT * FROM memory WHERE user_id=? AND content=?", (user_id, cleaned)).fetchone()
         if existing:
             conn.execute("UPDATE memory SET kind=?, updated_at=? WHERE id=?", (kind, now, existing["id"]))
             return {**dict(existing), "kind": kind, "updated_at": now}
-        item = {"id": str(uuid.uuid4()), "kind": kind, "content": cleaned, "created_at": now, "updated_at": now}
-        conn.execute(
-            "INSERT INTO memory(id, kind, content, created_at, updated_at) VALUES (?,?,?,?,?)",
-            (item["id"], item["kind"], item["content"], now, now),
-        )
+        item = {"id": str(uuid.uuid4()), "user_id": user_id, "kind": kind, "content": cleaned, "created_at": now, "updated_at": now}
+        conn.execute("INSERT INTO memory(id, user_id, kind, content, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                     (item["id"], user_id, kind, cleaned, now, now))
         return item
 
 
-def update_memory(memory_id: str, *, content: str | None = None, kind: str | None = None) -> dict[str, Any] | None:
+def delete_memory(user_id: str, memory_id: str) -> bool:
     with _db(commit=True) as conn:
-        row = conn.execute("SELECT * FROM memory WHERE id=?", (memory_id,)).fetchone()
-        if not row:
-            return None
-        new_content = content.strip() if content is not None else row["content"]
-        new_kind = kind.strip() if kind is not None else row["kind"]
-        now = _utc()
-        conn.execute("UPDATE memory SET content=?, kind=?, updated_at=? WHERE id=?", (new_content, new_kind, now, memory_id))
-        return {**dict(row), "content": new_content, "kind": new_kind, "updated_at": now}
+        return conn.execute("DELETE FROM memory WHERE id=? AND user_id=?", (memory_id, user_id)).rowcount > 0
 
 
-def delete_memory(memory_id: str) -> bool:
-    with _db(commit=True) as conn:
-        return conn.execute("DELETE FROM memory WHERE id=?", (memory_id,)).rowcount > 0
+# ---------------------------------------------------------------- Knowledge & Competitors (shared team assets)
 
 
-def get_harness_thread(session_id: str, provider: str) -> str | None:
+def _knowledge_row(r: sqlite3.Row) -> dict[str, Any]:
+    item = dict(r)
+    item["tags"] = _parse_json(item.pop("tags_json", "[]"), [])
+    return item
+
+
+def list_knowledge(*, status: str = "", category: str = "", query: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    clauses, params = [], []
+    if status.strip():
+        clauses.append("status = ?")
+        params.append(status.strip())
+    if category.strip():
+        clauses.append("category = ?")
+        params.append(category.strip())
+    if query.strip():
+        like = f"%{query.strip()}%"
+        clauses.append("(title LIKE ? OR content LIKE ? OR tags_json LIKE ?)")
+        params.extend([like, like, like])
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(300, limit)))
     with _db() as conn:
-        row = conn.execute("SELECT thread_id FROM harness_threads WHERE session_id=? AND provider=?", (session_id, provider)).fetchone()
-        return str(row["thread_id"]) if row else None
+        rows = conn.execute(f"SELECT * FROM knowledge_items {where} ORDER BY updated_at DESC LIMIT ?", params).fetchall()
+        return [_knowledge_row(r) for r in rows]
 
 
-def upsert_harness_thread(session_id: str, provider: str, thread_id: str) -> None:
+def create_knowledge(title: str, content: str, *, category: str = "methodology", source: str = "", tags: list[str] | None = None, status: str = "draft", author_id: str = "", approved_by: str = "") -> dict[str, Any]:
     now = _utc()
+    kid = str(uuid.uuid4())
+    tag_list = [str(t).strip() for t in (tags or []) if str(t).strip()][:12]
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO harness_threads(session_id, provider, thread_id, created_at, updated_at) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(session_id, provider) DO UPDATE SET thread_id=excluded.thread_id, updated_at=excluded.updated_at",
-            (session_id, provider, thread_id, now, now),
+            "INSERT INTO knowledge_items(id, category, title, content, source, tags_json, status, author_id, approved_by, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (kid, category.strip() or "methodology", title.strip(), content.strip(), source.strip(),
+             json.dumps(tag_list, ensure_ascii=False), status, author_id, approved_by, now, now),
         )
+        return _knowledge_row(conn.execute("SELECT * FROM knowledge_items WHERE id=?", (kid,)).fetchone())
 
 
-def delete_harness_thread(session_id: str, provider: str) -> None:
+def update_knowledge(kid: str, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"category", "title", "content", "source", "status", "approved_by"}
+    updates, params = [], []
+    for k, v in fields.items():
+        if k in allowed and v is not None:
+            updates.append(f"{k}=?")
+            params.append(str(v).strip())
+        elif k == "tags" and isinstance(v, list):
+            updates.append("tags_json=?")
+            params.append(json.dumps([str(t).strip() for t in v if str(t).strip()][:12], ensure_ascii=False))
+    if not updates:
+        return None
+    updates.append("updated_at=?")
+    params.extend([_utc(), kid])
     with _db(commit=True) as conn:
-        conn.execute("DELETE FROM harness_threads WHERE session_id=? AND provider=?", (session_id, provider))
+        conn.execute(f"UPDATE knowledge_items SET {', '.join(updates)} WHERE id=?", params)
+        row = conn.execute("SELECT * FROM knowledge_items WHERE id=?", (kid,)).fetchone()
+        return _knowledge_row(row) if row else None
 
 
-def list_schedules() -> list[dict[str, Any]]:
+def delete_knowledge(kid: str) -> bool:
+    with _db(commit=True) as conn:
+        return conn.execute("DELETE FROM knowledge_items WHERE id=?", (kid,)).rowcount > 0
+
+
+def list_competitors() -> list[dict[str, Any]]:
     with _db() as conn:
-        rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+        return [dict(r) for r in conn.execute("SELECT * FROM competitors ORDER BY updated_at DESC").fetchall()]
+
+
+def upsert_competitor(name: str, **fields: Any) -> dict[str, Any]:
+    clean = name.strip()
+    now = _utc()
+    vals = {k: str(fields.get(k) or "").strip() for k in ("category", "website", "positioning", "strengths", "weaknesses", "watch_points")}
+    with _db(commit=True) as conn:
+        existing = conn.execute("SELECT id FROM competitors WHERE name=?", (clean,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE competitors SET category=?, website=?, positioning=?, strengths=?, weaknesses=?, watch_points=?, updated_at=? WHERE id=?",
+                (vals["category"], vals["website"], vals["positioning"], vals["strengths"], vals["weaknesses"], vals["watch_points"], now, existing["id"]),
+            )
+            return dict(conn.execute("SELECT * FROM competitors WHERE id=?", (existing["id"],)).fetchone())
+        cid = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO competitors(id, name, category, website, positioning, strengths, weaknesses, watch_points, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, clean, vals["category"], vals["website"], vals["positioning"], vals["strengths"], vals["weaknesses"], vals["watch_points"], now),
+        )
+        return dict(conn.execute("SELECT * FROM competitors WHERE id=?", (cid,)).fetchone())
+
+
+def delete_competitor(cid: str) -> bool:
+    with _db(commit=True) as conn:
+        return conn.execute("DELETE FROM competitors WHERE id=?", (cid,)).rowcount > 0
+
+
+# ---------------------------------------------------------------- Sources & Intel Pipeline
+
+
+def _source_row(r: sqlite3.Row) -> dict[str, Any]:
+    item = dict(r)
+    item["enabled"] = bool(item.get("enabled", 1))
+    item["keywords"] = _parse_json(item.pop("keywords_json", "[]"), [])
+    return item
+
+
+def list_sources() -> list[dict[str, Any]]:
+    with _db() as conn:
+        return [_source_row(r) for r in conn.execute("SELECT * FROM sources ORDER BY created_at DESC").fetchall()]
+
+
+def create_source(name: str, url: str, *, kind: str = "rss", keywords: list[str] | None = None) -> dict[str, Any]:
+    now = _utc()
+    sid = str(uuid.uuid4())
+    kws = [str(k).strip() for k in (keywords or []) if str(k).strip()][:20]
+    with _db(commit=True) as conn:
+        conn.execute(
+            "INSERT INTO sources(id, name, kind, url, keywords_json, enabled, health, created_at) VALUES (?,?,?,?,?,1,'unknown',?)",
+            (sid, name.strip(), kind.strip() or "rss", url.strip(), json.dumps(kws, ensure_ascii=False), now),
+        )
+        return _source_row(conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone())
+
+
+def update_source(sid: str, **fields: Any) -> dict[str, Any] | None:
+    updates, params = [], []
+    for k in ("name", "kind", "url", "health", "last_ok_at", "last_error"):
+        if k in fields and fields[k] is not None:
+            updates.append(f"{k}=?")
+            params.append(str(fields[k]))
+    if "enabled" in fields and fields["enabled"] is not None:
+        updates.append("enabled=?")
+        params.append(1 if fields["enabled"] else 0)
+    if "keywords" in fields and isinstance(fields["keywords"], list):
+        updates.append("keywords_json=?")
+        params.append(json.dumps([str(x).strip() for x in fields["keywords"] if str(x).strip()], ensure_ascii=False))
+    if not updates:
+        return None
+    params.append(sid)
+    with _db(commit=True) as conn:
+        conn.execute(f"UPDATE sources SET {', '.join(updates)} WHERE id=?", params)
+        row = conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
+        return _source_row(row) if row else None
+
+
+def delete_source(sid: str) -> bool:
+    with _db(commit=True) as conn:
+        return conn.execute("DELETE FROM sources WHERE id=?", (sid,)).rowcount > 0
+
+
+def insert_intel_item(title: str, content: str, content_hash: str, *, source_id: str = "", source_name: str = "", url: str = "", published_at: str = "") -> dict[str, Any] | None:
+    now = _utc()
+    iid = str(uuid.uuid4())
+    with _db(commit=True) as conn:
+        if conn.execute("SELECT 1 FROM intel_items WHERE content_hash=?", (content_hash,)).fetchone():
+            return None
+        conn.execute(
+            "INSERT INTO intel_items(id, source_id, source_name, title, url, content, content_hash, published_at, fetched_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (iid, source_id, source_name, title.strip(), url.strip(), content.strip(), content_hash, published_at, now),
+        )
+        return dict(conn.execute("SELECT * FROM intel_items WHERE id=?", (iid,)).fetchone())
+
+
+def create_intel_insight(
+    intel_id: str, *, relevance_score: int, severity: str, summary: str, so_what: str,
+    actions: list[str], citations: list[dict], gate_status: str, gate_report: dict, review_status: str,
+) -> dict[str, Any]:
+    now = _utc()
+    nid = str(uuid.uuid4())
+    with _db(commit=True) as conn:
+        conn.execute(
+            "INSERT INTO intel_insights(id, intel_id, relevance_score, severity, summary, so_what, actions_json, citations_json, gate_status, gate_report_json, review_status, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (nid, intel_id, int(relevance_score), severity, summary, so_what,
+             json.dumps(actions, ensure_ascii=False), json.dumps(citations, ensure_ascii=False),
+             gate_status, json.dumps(gate_report, ensure_ascii=False), review_status, now),
+        )
+    return get_intel_insight(nid)  # type: ignore[return-value]
+
+
+def _insight_row(r: sqlite3.Row) -> dict[str, Any]:
+    item = dict(r)
+    item["actions"] = _parse_json(item.pop("actions_json", "[]"), [])
+    item["citations"] = _parse_json(item.pop("citations_json", "[]"), [])
+    item["gate_report"] = _parse_json(item.pop("gate_report_json", "{}"), {})
+    return item
+
+
+def get_intel_insight(insight_id: str) -> dict[str, Any] | None:
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT ins.*, it.title AS item_title, it.url AS item_url, it.source_name AS source_name, it.fetched_at AS fetched_at "
+            "FROM intel_insights ins JOIN intel_items it ON it.id = ins.intel_id WHERE ins.id=?",
+            (insight_id,),
+        ).fetchone()
+        return _insight_row(row) if row else None
+
+
+def list_intel_insights(*, review_status: str = "", severity: str = "", query: str = "", limit: int = 80) -> list[dict[str, Any]]:
+    clauses, params = [], []
+    if review_status.strip():
+        clauses.append("ins.review_status = ?")
+        params.append(review_status.strip())
+    if severity.strip():
+        clauses.append("ins.severity = ?")
+        params.append(severity.strip())
+    if query.strip():
+        like = f"%{query.strip()}%"
+        clauses.append("(it.title LIKE ? OR ins.summary LIKE ? OR ins.so_what LIKE ?)")
+        params.extend([like, like, like])
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(200, limit)))
+    with _db() as conn:
+        rows = conn.execute(
+            f"SELECT ins.*, it.title AS item_title, it.url AS item_url, it.source_name AS source_name, it.fetched_at AS fetched_at "
+            f"FROM intel_insights ins JOIN intel_items it ON it.id = ins.intel_id {where} ORDER BY ins.created_at DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_insight_row(r) for r in rows]
+
+
+def update_intel_review(insight_id: str, review_status: str) -> dict[str, Any] | None:
+    if review_status not in {"published", "pending_review", "rejected"}:
+        raise ValueError("无效的审核状态")
+    with _db(commit=True) as conn:
+        conn.execute("UPDATE intel_insights SET review_status=? WHERE id=?", (review_status, insight_id))
+    return get_intel_insight(insight_id)
+
+
+# ---------------------------------------------------------------- Schedules & Inbox (user-scoped!)
+
+
+def list_schedules(user_id: str | None = None) -> list[dict[str, Any]]:
+    with _db() as conn:
+        if user_id:
+            rows = conn.execute("SELECT * FROM schedules WHERE user_id=? ORDER BY created_at DESC", (user_id,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
         return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
 
 
-def get_schedule(schedule_id: str) -> dict[str, Any] | None:
+def get_schedule(schedule_id: str, user_id: str | None = None) -> dict[str, Any] | None:
     with _db() as conn:
-        row = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
+        if user_id:
+            row = conn.execute("SELECT * FROM schedules WHERE id=? AND user_id=?", (schedule_id, user_id)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
         return {**dict(row), "enabled": bool(row["enabled"])} if row else None
 
 
 def create_schedule(
-    title: str, prompt: str, *, provider: str = "auto", working_dir: str = "",
+    user_id: str, title: str, prompt: str, *, job_type: str = "chat", provider: str = "auto",
     interval_minutes: int = 0, daily_time: str = "", enabled: bool = True, next_run_at: str = "",
 ) -> dict[str, Any]:
     now = _utc()
     sid = str(uuid.uuid4())
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO schedules(id, title, prompt, provider, working_dir, interval_minutes, daily_time, enabled, next_run_at, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (sid, title.strip(), prompt.strip(), provider.strip() or "auto", working_dir.strip(),
+            "INSERT INTO schedules(id, user_id, title, prompt, job_type, provider, interval_minutes, daily_time, enabled, next_run_at, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, user_id, title.strip(), prompt.strip(), job_type.strip() or "chat", provider.strip() or "auto",
              max(0, int(interval_minutes or 0)), daily_time.strip(), 1 if enabled else 0, next_run_at, now, now),
         )
-        row = conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
-        return {**dict(row), "enabled": bool(row["enabled"])}
+        return {**dict(conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()), "enabled": enabled}
 
 
-def update_schedule(schedule_id: str, **fields: Any) -> dict[str, Any] | None:
-    allowed = {"title", "prompt", "provider", "working_dir", "interval_minutes", "daily_time", "enabled", "last_run_at", "next_run_at", "last_status", "session_id"}
+def update_schedule(schedule_id: str, user_id: str | None = None, **fields: Any) -> dict[str, Any] | None:
+    allowed = {"title", "prompt", "job_type", "provider", "interval_minutes", "daily_time", "enabled", "last_run_at", "next_run_at", "last_status", "session_id"}
     updates, params = [], []
     for k, v in fields.items():
         if k in allowed and v is not None:
             updates.append(f"{k}=?")
             params.append((1 if v else 0) if k == "enabled" else v)
     if not updates:
-        return get_schedule(schedule_id)
+        return get_schedule(schedule_id, user_id)
     updates.append("updated_at=?")
-    params.extend([_utc(), schedule_id])
+    params.append(_utc())
+    where = "WHERE id=? AND user_id=?" if user_id else "WHERE id=?"
+    params.extend([schedule_id, user_id] if user_id else [schedule_id])
     with _db(commit=True) as conn:
-        conn.execute(f"UPDATE schedules SET {', '.join(updates)} WHERE id=?", params)
-        row = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
-        return {**dict(row), "enabled": bool(row["enabled"])} if row else None
+        conn.execute(f"UPDATE schedules SET {', '.join(updates)} {where}", params)
+    return get_schedule(schedule_id, user_id)
 
 
-def delete_schedule(schedule_id: str) -> bool:
+def delete_schedule(user_id: str, schedule_id: str) -> bool:
     with _db(commit=True) as conn:
-        return conn.execute("DELETE FROM schedules WHERE id=?", (schedule_id,)).rowcount > 0
+        return conn.execute("DELETE FROM schedules WHERE id=? AND user_id=?", (schedule_id, user_id)).rowcount > 0
 
 
-def list_inbox(limit: int = 80) -> list[dict[str, Any]]:
+def list_inbox(user_id: str, limit: int = 80) -> list[dict[str, Any]]:
     with _db() as conn:
-        rows = conn.execute("SELECT * FROM inbox_items ORDER BY created_at DESC LIMIT ?", (max(1, min(200, limit)),)).fetchall()
-        return [{**dict(r), "unread": bool(r["unread"])} for r in rows]
+        rows = conn.execute("SELECT * FROM inbox_items WHERE user_id=? ORDER BY created_at DESC LIMIT ?", (user_id, max(1, min(200, limit)))).fetchall()
+        return [{**dict(r), "unread": bool(r["unread"]), "citations": _parse_json(r["citations_json"], [])} for r in rows]
 
 
-def create_inbox_item(title: str, content: str, *, summary: str = "", schedule_id: str = "", session_id: str = "") -> dict[str, Any]:
+def create_inbox_item(user_id: str, title: str, content: str, *, kind: str = "report", summary: str = "", schedule_id: str = "", session_id: str = "", citations: list[dict] | None = None) -> dict[str, Any]:
     now = _utc()
     iid = str(uuid.uuid4())
     short = summary.strip() or content.strip().replace("\n", " ")[:180]
+    cits = [c for c in (citations or []) if isinstance(c, dict)]
     with _db(commit=True) as conn:
         conn.execute(
-            "INSERT INTO inbox_items(id, schedule_id, session_id, title, summary, content, unread, created_at) VALUES (?,?,?,?,?,?,1,?)",
-            (iid, schedule_id, session_id, title.strip(), short, content, now),
+            "INSERT INTO inbox_items(id, user_id, kind, schedule_id, session_id, title, summary, content, citations_json, unread, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,1,?)",
+            (iid, user_id, kind, schedule_id, session_id, title.strip(), short, content, json.dumps(cits, ensure_ascii=False), now),
         )
         row = conn.execute("SELECT * FROM inbox_items WHERE id=?", (iid,)).fetchone()
-        return {**dict(row), "unread": bool(row["unread"])}
+        return {**dict(row), "unread": True, "citations": cits}
 
 
-def mark_inbox_read(item_id: str, unread: bool = False) -> bool:
+def mark_inbox_read(user_id: str, item_id: str, unread: bool = False) -> bool:
     with _db(commit=True) as conn:
-        return conn.execute("UPDATE inbox_items SET unread=? WHERE id=?", (1 if unread else 0, item_id)).rowcount > 0
+        return conn.execute("UPDATE inbox_items SET unread=? WHERE id=? AND user_id=?", (1 if unread else 0, item_id, user_id)).rowcount > 0
 
 
-def delete_inbox_item(item_id: str) -> bool:
+def delete_inbox_item(user_id: str, item_id: str) -> bool:
     with _db(commit=True) as conn:
-        return conn.execute("DELETE FROM inbox_items WHERE id=?", (item_id,)).rowcount > 0
-
-
-def export_path() -> Path:
-    return DB_PATH
-
-
-def purge_empty_sessions() -> int:
-    with _db(commit=True) as conn:
-        ids = [
-            r["id"] for r in conn.execute(
-                "SELECT s.id FROM sessions s LEFT JOIN messages m ON m.session_id=s.id GROUP BY s.id HAVING COUNT(m.id)=0"
-            ).fetchall()
-        ]
-        for sid in ids:
-            for table, col in (("runs", "session_id"), ("harness_threads", "session_id"), ("sessions", "id")):
-                conn.execute(f"DELETE FROM {table} WHERE {col}=?", (sid,))
-        return len(ids)
-
-
-def session_message_counts(session_ids: list[str]) -> dict[str, int]:
-    if not session_ids:
-        return {}
-    with _db() as conn:
-        qmarks = ",".join("?" for _ in session_ids)
-        rows = conn.execute(
-            f"SELECT session_id, COUNT(*) AS n FROM messages WHERE session_id IN ({qmarks}) GROUP BY session_id",
-            session_ids,
-        ).fetchall()
-        return {r["session_id"]: int(r["n"]) for r in rows}
+        return conn.execute("DELETE FROM inbox_items WHERE id=? AND user_id=?", (item_id, user_id)).rowcount > 0

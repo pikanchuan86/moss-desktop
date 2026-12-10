@@ -1,4 +1,4 @@
-"""Run chassis regressions without loading or changing the installed MOSS home."""
+"""Run Ding Yuanying Cloud Agent backend tests in an isolated temp home."""
 
 from __future__ import annotations
 
@@ -11,18 +11,29 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-with tempfile.TemporaryDirectory(prefix="moss-tests-") as temporary:
+with tempfile.TemporaryDirectory(prefix="dingyuanying-tests-") as temporary:
     home = Path(temporary)
     env = dict(os.environ)
     env.update({
-        "MOSS_HOME": str(home),
-        "MOSS_DATA": str(home / "data"),
-        "HERMES_HOME": str(home / "empty-hermes"),
-        "MOSS_CODEX_WORKSPACE": str(home / "workspace"),
-        "MOSS_TOKEN": "isolated-regression-token",
-        "MOSS_INSTANCE_ID": "isolated-regression-instance",
-        "MOSS_ALLOWED_ORIGINS": "moss://app",
-        "MOSS_PORT": "0",
+        "DING_HOME": str(home),
+        "DING_DATA": str(home / "data"),
+        "DING_SECRET_KEY": "isolated-dingyuanying-test-secret-key-0123456789",
+        "DING_ALLOWED_ORIGINS": "",
+        "DING_HOST": "127.0.0.1",
+        "DING_PORT": "0",
+        "CRON_SECRET": "test-cron-secret",
+        "VERCEL": "",
+        "VERCEL_ENV": "",
+        "OPENAI_API_KEY": "",
+        "ANTHROPIC_API_KEY": "",
+        "DASHSCOPE_API_KEY": "",
+        "QWEN_API_KEY": "",
+        "DEEPSEEK_API_KEY": "",
+        "DEEPSEEK_KEY": "",
+        "KIMI_API_KEY": "",
+        "KIMI_KEY": "",
+        "TAVILY_API_KEY": "",
+        "DING_PROXY_URL": "",
         "PYTHONDONTWRITEBYTECODE": "1",
     })
     result = subprocess.run(

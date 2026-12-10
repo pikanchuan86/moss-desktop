@@ -1,4 +1,4 @@
-"""主动值班调度器：按间隔或每日时刻自动跑任务并把成果投递到收件箱。"""
+"""云端主动值班调度器：支持定时问答任务与定时情报管线晨报推送。"""
 
 from __future__ import annotations
 
@@ -30,26 +30,30 @@ def compute_next_run(interval_minutes: int = 0, daily_time: str = "", *, now: da
     return ""
 
 
-async def execute_schedule(schedule_id: str, runner: Callable[[dict, str], Awaitable[tuple[str, str]]]) -> dict:
-    sched = get_schedule(schedule_id)
+async def execute_schedule(schedule_id: str, runner: Callable[[dict, str], Awaitable[tuple[str, str]]], *, user_id: str | None = None) -> dict:
+    sched = get_schedule(schedule_id, user_id)
     if not sched:
         raise KeyError("schedule not found")
     if schedule_id in _RUNNING:
-        return {"ok": False, "error": "该定时任务正在运行中"}
+        return {"ok": False, "error": "该值班任务正在执行中"}
     _RUNNING.add(schedule_id)
+    owner_id = sched["user_id"]
     try:
         sid = sched.get("session_id") or ""
-        if not sid or not get_session(sid):
-            s = create_session(f"值班 · {sched['title']}", working_dir=sched.get("working_dir") or "", provider=sched.get("provider") or "auto")
-            sid = s["id"]
+        if sched.get("job_type") != "intel_pipeline":
+            if not sid or not get_session(owner_id, sid):
+                s = create_session(owner_id, f"值班 · {sched['title']}", provider=sched.get("provider") or "auto")
+                sid = s["id"]
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         nxt = compute_next_run(sched.get("interval_minutes") or 0, sched.get("daily_time") or "")
         update_schedule(schedule_id, session_id=sid, last_run_at=now_iso, next_run_at=nxt, last_status="running")
         status, content = await runner(sched, sid)
         update_schedule(schedule_id, last_status=status)
         item = create_inbox_item(
-            f"{sched['title']}" + ("（失败）" if status != "ok" else ""),
-            content or f"任务结束（{status}）",
+            owner_id,
+            sched["title"] + ("（失败）" if status != "ok" else ""),
+            content or f"值班任务结束（{status}）",
+            kind="intel_brief" if sched.get("job_type") == "intel_pipeline" else "duty_report",
             schedule_id=schedule_id,
             session_id=sid,
         )

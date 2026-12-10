@@ -3,23 +3,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-PY="${MOSS_PYTHON:-}"
-if [[ -z "$PY" ]]; then
-  for c in "$ROOT/.venv/bin/python" "$HOME/.local/bin/python3.11" python3.11 python3; do
-    if command -v "$c" >/dev/null 2>&1 || [[ -x "$c" ]]; then
-      PY="$c"
-      break
-    fi
-  done
-fi
-
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-  "$PY" -m venv "$ROOT/.venv"
-  "$ROOT/.venv/bin/pip" install -r "$ROOT/services/chassis/requirements.txt"
+  bash "$ROOT/scripts/setup-chassis.sh"
 fi
 
-cd "$ROOT/apps/desktop"
-if [[ ! -d node_modules ]]; then
-  npm install
+if [[ ! -d "$ROOT/apps/web/node_modules" ]]; then
+  npm --prefix "$ROOT/apps/web" install --no-audit --no-fund
 fi
+
+export DING_HOST="${DING_HOST:-127.0.0.1}"
+export DING_PORT="${DING_PORT:-8080}"
+
+echo "[dingyuanying] Starting API backend on http://${DING_HOST}:${DING_PORT} ..."
+(cd "$ROOT/services/chassis" && exec "$ROOT/.venv/bin/python" -m uvicorn app:app --host "$DING_HOST" --port "$DING_PORT" --reload) &
+API_PID=$!
+trap 'kill "$API_PID" 2>/dev/null || true' EXIT
+
+echo "[dingyuanying] Starting Vite Web UI dev server on http://127.0.0.1:5173 ..."
+cd "$ROOT/apps/web"
 npm run dev

@@ -1,106 +1,106 @@
-"""莫丝桌面底盘:编排层 + 极智薄 loop + Codex 底座 + 记忆/技能/工作区/值班调度。"""
+"""丁元英云端市场大师 Agent 服务：多用户认证、战略对话、情报管线、知识库/竞品与 Web/Vercel 托管。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import secrets
-import socket
+import sqlite3
 import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from auth_store import describe_auth_readiness
-from codex_harness import account_state as codex_account_state, close_codex, codex_runtime_available, run_codex, start_chatgpt_login
+import settings
+from auth import hash_password, issue_token, verify_password, verify_token
 from config_store import delete_custom_provider, load_config, public_config, read_soul_text, save_config, save_soul_text, upsert_custom_provider
-from desktop_control import ControlError
-from extensions import delete_mcp_server, discover_skills, list_mcp_servers, upsert_mcp_server, workspace_git_diff, workspace_read_file, workspace_tree
+from intel_pipeline import format_morning_brief, ingest_single_intel, run_intel_pipeline
 from loop import run_loop
-from process_control import shutdown_processes
 from providers import ProviderError, all_providers, provider_ready
-from run_control import CURRENT_RUN, RunControl, clear_session_allows
+from run_control import CURRENT_RUN, RunControl
+from safety_gate import run_safety_gate
 from scheduler import compute_next_run, execute_schedule, start_scheduler, stop_scheduler
-from settings import (
-    ALLOWED_ORIGINS, INSTANCE_ID, LOOP_PROVIDERS, MAX_CONCURRENT_RUNS, MAX_SECONDS,
-    PORT, PUBLIC_ENGINE_ERROR, PUBLIC_TIMEOUT_ERROR, TOKEN,
-)
+from skills import discover_skills
 from store import (
-    add_message, create_run, create_schedule, create_session, delete_inbox_item, delete_memory,
-    delete_schedule, delete_session, finish_run, get_run, get_session, init_db, list_inbox,
-    list_memory, list_messages, list_schedules, list_sessions, mark_inbox_read,
-    pop_trailing_assistants, purge_empty_sessions, session_message_counts, update_memory,
-    update_schedule, update_session, upsert_memory,
+    add_message, create_inbox_item, create_knowledge, create_run, create_schedule, create_session,
+    create_source, create_user, delete_competitor, delete_inbox_item, delete_knowledge, delete_memory,
+    delete_schedule, delete_session, delete_source, finish_run, get_run, get_session, get_user,
+    get_user_by_email, init_db, list_competitors, list_inbox, list_intel_insights, list_knowledge,
+    list_memory, list_messages, list_schedules, list_sessions, list_sources, list_users,
+    mark_inbox_read, pop_trailing_assistants, session_message_counts, update_intel_review,
+    update_knowledge, update_schedule, update_session, update_source, update_user_role,
+    upsert_competitor, upsert_memory, user_count,
 )
 
-app = FastAPI(title="Moss Desktop Chassis", docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=list(ALLOWED_ORIGINS),
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-Moss-Session-Id", "X-Moss-Run-Id"],
-)
+app = FastAPI(title="Ding Yuanying Cloud Agent", docs_url=None, redoc_url=None, openapi_url=None)
+if settings.ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.ALLOWED_ORIGINS),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["X-Ding-Session-Id", "X-Ding-Run-Id"],
+    )
+
+MODEL_CLIENT = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=30.0))
+RUN_SEMAPHORE = asyncio.Semaphore(settings.MAX_CONCURRENT_RUNS)
+ACTIVE_RUNS: dict[str, RunControl] = {}
 
 
 def _err(msg: str, status: int = 400) -> JSONResponse:
     return JSONResponse({"error": msg}, status_code=status)
 
 
-def _bearer_ok(value: str) -> bool:
-    return bool(TOKEN) and secrets.compare_digest(value.encode(), f"Bearer {TOKEN}".encode())
+def _extract_token(request: Request) -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return (request.cookies.get("ding_token") or "").strip()
 
 
-class LocalAccessMiddleware:
-    def __init__(self, app):
-        self.application = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
-            origin = headers.get("origin")
-            if origin is not None and origin not in ALLOWED_ORIGINS:
-                return await _err("origin denied", 403)(scope, receive, send)
-            is_preflight = scope["method"] == "OPTIONS" and origin is not None and "access-control-request-method" in headers
-            if not is_preflight and not _bearer_ok(headers.get("authorization", "")):
-                return await _err("unauthorized", 401)(scope, receive, send)
-        await self.application(scope, receive, send)
+def _current_user(request: Request) -> dict[str, Any] | None:
+    payload = verify_token(_extract_token(request))
+    if not payload or not payload.get("sub"):
+        return None
+    return get_user(str(payload["sub"]))
 
 
-app.add_middleware(LocalAccessMiddleware)
-
-MODEL_CLIENT = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=30.0))
-RUN_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
-ACTIVE_RUNS: dict[str, RunControl] = {}
+def _require_editor(user: dict[str, Any]) -> bool:
+    return user.get("role") in {"editor", "admin"}
 
 
 async def _run_scheduled_job(sched: dict, session_id: str) -> tuple[str, str]:
+    owner_id = sched["user_id"]
+    if sched.get("job_type") == "intel_pipeline":
+        stats = await run_intel_pipeline(MODEL_CLIENT, user_id="")
+        brief = format_morning_brief()
+        summary = f"扫描 {stats['sourcesChecked']} 个信息源，新增 {stats['ingested']} 条洞察（{stats['blocked']} 条待人审）。\n\n{brief}"
+        return "ok", summary
     prompt = str(sched.get("prompt") or "").strip()
     provider_key = str(sched.get("provider") or "auto")
-    working_dir = str(sched.get("working_dir") or "")
-    add_message(session_id, "user", prompt)
+    add_message(owner_id, session_id, "user", prompt)
     providers = all_providers()
-    cfg = providers.get(provider_key) or providers["default"]
-    run_id = create_run(session_id, provider_key, cfg["model"])
+    cfg = providers.get(provider_key) or next(iter(providers.values()))
+    run_id = create_run(owner_id, session_id, provider_key, cfg["model"])
     envelope = {
-        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "moss-desktop-0.2"},
-        "sessionId": session_id, "workingDir": working_dir, "permissionMode": "balanced",
-        "intent": "normal", "lang": "zh", "model": {"model": cfg["model"], "provider": provider_key},
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "dingyuanying-cloud-1.0"},
+        "userId": owner_id, "sessionId": session_id, "intent": "normal", "lang": "zh",
+        "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": prompt}], "context": {"scheduled": True},
     }
     text_out: list[str] = []
-    async for raw in run_ndjson(envelope, session_id, run_id):
+    async for raw in run_ndjson(envelope, owner_id, session_id, run_id):
         with suppress(Exception):
             ev = json.loads(raw)
             if ev.get("type") == "text":
                 text_out.append(str(ev.get("text") or ""))
-    row = get_run(run_id)
+    row = get_run(owner_id, run_id)
     status = row["status"] if row else "error"
     return status, "".join(text_out).strip() or (row.get("error") if row else "")
 
@@ -108,295 +108,164 @@ async def _run_scheduled_job(sched: dict, session_id: str) -> tuple[str, str]:
 @app.on_event("startup")
 async def _startup():
     init_db()
-    start_scheduler(_run_scheduled_job)
+    if not settings.IS_VERCEL:
+        start_scheduler(_run_scheduled_job)
+
+
+init_db()
 
 
 @app.on_event("shutdown")
 async def _shutdown():
     await stop_scheduler()
     await asyncio.gather(*(cancel_control(c) for c in list(ACTIVE_RUNS.values())), return_exceptions=True)
-    await shutdown_processes()
-    await close_codex()
     await MODEL_CLIENT.aclose()
 
 
-def authorized(request: Request) -> bool:
-    return _bearer_ok(request.headers.get("Authorization", ""))
+# ---------------------------------------------------------------- Auth & Health
 
 
+@app.get("/api/health")
 @app.get("/health")
-async def health():
+async def health(request: Request):
+    user = _current_user(request)
     merged = all_providers()
-    allowed_keys = set(LOOP_PROVIDERS) | set(merged.keys())
     providers = {
-        key: {
-            "label": cfg.get("label") or key,
-            "model": cfg["model"],
-            "ready": codex_runtime_available() if cfg.get("style") == "codex-app-server" else provider_ready(cfg),
-            "auth": cfg.get("auth") or "",
-            "custom": cfg.get("auth") == "custom-config",
-        }
-        for key, cfg in merged.items() if key in allowed_keys
+        k: {"label": c.get("label") or k, "model": c["model"], "ready": provider_ready(c), "custom": c.get("auth") == "custom-config"}
+        for k, c in merged.items()
     }
-    unread = sum(1 for item in list_inbox(50) if item.get("unread"))
+    unread = sum(1 for x in list_inbox(user["id"], 50) if x.get("unread")) if user else 0
     return {
-        "ok": True, "product": "moss", "instanceId": INSTANCE_ID, "engine": "chassis",
-        "loopProviders": sorted(allowed_keys), "maxSeconds": MAX_SECONDS, "maxConcurrent": MAX_CONCURRENT_RUNS,
-        "providers": providers, "auth": describe_auth_readiness(), "unreadInbox": unread,
-        "defaults": {"auto": "auto", "flagship": "default", "advanced": "advanced", "fast": "fast"},
+        "ok": True, "product": "dingyuanying", "name": "丁元英", "mode": "cloud", "serverless": settings.IS_VERCEL, "version": "1.0.0",
+        "hasUsers": user_count() > 0, "authenticated": bool(user), "user": user,
+        "maxConcurrent": settings.MAX_CONCURRENT_RUNS, "providers": providers, "unreadInbox": unread,
     }
 
 
-@app.get("/sessions")
-async def sessions(limit: int = 100, q: str = "", include_archived: bool = False):
-    items = list_sessions(limit, query=q, include_archived=include_archived)
-    counts = session_message_counts([s["id"] for s in items])
+@app.post("/api/auth/register")
+async def auth_register(request: Request):
+    body = await request.json()
+    email = str((body or {}).get("email") or "").strip().lower()
+    name = str((body or {}).get("name") or "").strip()
+    password = str((body or {}).get("password") or "")
+    if "@" not in email or len(password) < 6:
+        return _err("请输入有效邮箱，且密码至少 6 位", 400)
+    role = "admin" if user_count() == 0 else "member"
+    try:
+        user = create_user(email, name or email.split("@")[0], hash_password(password), role=role)
+    except sqlite3.IntegrityError:
+        return _err("该邮箱已注册", 409)
+    token = issue_token(user)
+    resp = JSONResponse({"ok": True, "user": user, "token": token})
+    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=settings.IS_VERCEL, max_age=7 * 24 * 3600)
+    return resp
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    body = await request.json()
+    email = str((body or {}).get("email") or "").strip().lower()
+    password = str((body or {}).get("password") or "")
+    record = get_user_by_email(email)
+    if not record or not verify_password(password, record["password_hash"]):
+        return _err("邮箱或密码错误", 401)
+    user = {k: record[k] for k in ("id", "email", "name", "role", "created_at", "updated_at")}
+    token = issue_token(user)
+    resp = JSONResponse({"ok": True, "user": user, "token": token})
+    resp.set_cookie("ding_token", token, httponly=True, samesite="lax", secure=settings.IS_VERCEL, max_age=7 * 24 * 3600)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("ding_token")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    user = _current_user(request)
+    return {"user": user} if user else _err("unauthorized", 401)
+
+
+@app.get("/api/users")
+async def users_get(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if user["role"] != "admin":
+        return _err("仅管理员可查看成员列表", 403)
+    return {"users": list_users()}
+
+
+@app.patch("/api/users/{uid}/role")
+async def users_role(uid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if user["role"] != "admin":
+        return _err("仅管理员可调整角色", 403)
+    body = await request.json()
+    try:
+        updated = update_user_role(uid, str((body or {}).get("role") or ""))
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    return {"user": updated} if updated else _err("not found", 404)
+
+
+# ---------------------------------------------------------------- Sessions & Chat (strict user_id isolation)
+
+
+@app.get("/api/sessions")
+async def sessions_list(request: Request, limit: int = 100, q: str = "", include_archived: bool = False):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    items = list_sessions(user["id"], limit, query=q, include_archived=include_archived)
+    counts = session_message_counts(user["id"], [s["id"] for s in items])
     for item in items:
         item["messageCount"] = counts.get(item["id"], 0)
     return {"sessions": items}
 
 
-@app.post("/sessions/purge-empty")
-async def sessions_purge_empty():
-    return {"deleted": purge_empty_sessions()}
-
-
-@app.post("/sessions")
+@app.post("/api/sessions")
 async def sessions_create(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
     body = await request.json() if await request.body() else {}
-    return create_session(
-        str((body or {}).get("title") or "新对话"),
-        working_dir=str((body or {}).get("workingDir") or (body or {}).get("working_dir") or ""),
-        permission_mode=str((body or {}).get("permissionMode") or ""),
-        provider=str((body or {}).get("provider") or ""),
-    )
+    return create_session(user["id"], str((body or {}).get("title") or "新营销任务"), provider=str((body or {}).get("provider") or "auto"))
 
 
-@app.get("/sessions/{session_id}")
-async def sessions_get(session_id: str):
-    session = get_session(session_id)
-    return {"session": session, "messages": list_messages(session_id)} if session else _err("not found", 404)
+@app.get("/api/sessions/{session_id}")
+async def sessions_get(session_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    session = get_session(user["id"], session_id)
+    return {"session": session, "messages": list_messages(user["id"], session_id)} if session else _err("not found", 404)
 
 
-@app.patch("/sessions/{session_id}")
+@app.patch("/api/sessions/{session_id}")
 async def sessions_patch(session_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
     body = await request.json()
-    updated = update_session(session_id, **(body if isinstance(body, dict) else {}))
-    if not updated:
-        return _err("not found", 404)
-    return {"ok": True, "session": updated}
+    updated = update_session(user["id"], session_id, **(body if isinstance(body, dict) else {}))
+    return {"ok": True, "session": updated} if updated else _err("not found", 404)
 
 
-@app.delete("/sessions/{session_id}")
-async def sessions_delete(session_id: str):
+@app.delete("/api/sessions/{session_id}")
+async def sessions_delete(session_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
     for control in list(ACTIVE_RUNS.values()):
-        if control.session_id == session_id:
+        if control.session_id == session_id and control.user_id == user["id"]:
             await cancel_control(control)
-    clear_session_allows(session_id)
-    delete_session(session_id)
-    return {"ok": True}
-
-
-@app.get("/memory")
-async def memory_get(limit: int = 100, q: str = "", kind: str = ""):
-    return {"memory": list_memory(limit, query=q, kind=kind)}
-
-
-@app.post("/memory")
-async def memory_post(request: Request):
-    body = await request.json()
-    content = str((body or {}).get("content") or "").strip()
-    if not content:
-        return _err("empty content", 400)
-    return upsert_memory(content, str((body or {}).get("kind") or "note"))
-
-
-@app.patch("/memory/{memory_id}")
-async def memory_patch(memory_id: str, request: Request):
-    body = await request.json()
-    updated = update_memory(memory_id, content=(body or {}).get("content"), kind=(body or {}).get("kind"))
-    return updated if updated else _err("not found", 404)
-
-
-@app.delete("/memory/{memory_id}")
-async def memory_delete(memory_id: str):
-    return {"ok": True} if delete_memory(memory_id) else _err("not found", 404)
-
-
-@app.get("/settings")
-async def settings_get():
-    return {"settings": public_config()}
-
-
-@app.put("/settings")
-async def settings_put(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        return _err("expected object", 400)
-    return {"settings": public_config(save_config(body))}
-
-
-@app.post("/settings/providers")
-async def settings_provider_upsert(request: Request):
-    body = await request.json()
-    try:
-        return {"settings": upsert_custom_provider(str((body or {}).get("id") or ""), body or {})}
-    except ValueError as exc:
-        return _err(str(exc), 400)
-
-
-@app.delete("/settings/providers/{provider_id}")
-async def settings_provider_delete(provider_id: str):
-    return {"settings": delete_custom_provider(provider_id)}
-
-
-@app.get("/soul")
-async def soul_get():
-    text, path = read_soul_text()
-    return {"content": text, "path": path}
-
-
-@app.put("/soul")
-async def soul_put(request: Request):
-    body = await request.json()
-    try:
-        path = save_soul_text(str((body or {}).get("content") or ""))
-        return {"ok": True, "path": path}
-    except ValueError as exc:
-        return _err(str(exc), 400)
-
-
-@app.get("/skills")
-async def skills_get(working_dir: str = ""):
-    return {"skills": [{k: s[k] for k in ("name", "description", "source", "path")} for s in discover_skills(working_dir)]}
-
-
-@app.get("/mcp")
-async def mcp_get():
-    return {"servers": list_mcp_servers()}
-
-
-@app.post("/mcp")
-async def mcp_post(request: Request):
-    body = await request.json()
-    try:
-        servers = upsert_mcp_server(str((body or {}).get("name") or ""), body or {})
-        await close_codex()
-        return {"servers": servers}
-    except ValueError as exc:
-        return _err(str(exc), 400)
-
-
-@app.delete("/mcp/{name}")
-async def mcp_delete(name: str):
-    servers = delete_mcp_server(name)
-    await close_codex()
-    return {"servers": servers}
-
-
-@app.get("/workspace/tree")
-async def ws_tree(path: str):
-    try:
-        return workspace_tree(path)
-    except ControlError as exc:
-        return _err(str(exc), 400)
-
-
-@app.get("/workspace/file")
-async def ws_file(path: str):
-    try:
-        return workspace_read_file(path)
-    except ControlError as exc:
-        return _err(str(exc), 400)
-
-
-@app.get("/workspace/diff")
-async def ws_diff(path: str):
-    try:
-        return await workspace_git_diff(path)
-    except ControlError as exc:
-        return _err(str(exc), 400)
-
-
-@app.get("/schedules")
-async def schedules_get():
-    return {"schedules": list_schedules()}
-
-
-@app.post("/schedules")
-async def schedules_post(request: Request):
-    body = await request.json()
-    title = str((body or {}).get("title") or "").strip()
-    prompt = str((body or {}).get("prompt") or "").strip()
-    if not title or not prompt:
-        return _err("标题和指令不能为空", 400)
-    interval = int((body or {}).get("intervalMinutes") or (body or {}).get("interval_minutes") or 0)
-    daily = str((body or {}).get("dailyTime") or (body or {}).get("daily_time") or "").strip()
-    nxt = compute_next_run(interval, daily)
-    item = create_schedule(
-        title, prompt,
-        provider=str((body or {}).get("provider") or "auto"),
-        working_dir=str((body or {}).get("workingDir") or (body or {}).get("working_dir") or ""),
-        interval_minutes=interval, daily_time=daily, enabled=bool((body or {}).get("enabled", True)), next_run_at=nxt,
-    )
-    return item
-
-
-@app.patch("/schedules/{schedule_id}")
-async def schedules_patch(schedule_id: str, request: Request):
-    body = await request.json()
-    patch = {}
-    if isinstance(body, dict):
-        for k, dst in (("title", "title"), ("prompt", "prompt"), ("provider", "provider"), ("workingDir", "working_dir"), ("intervalMinutes", "interval_minutes"), ("dailyTime", "daily_time"), ("enabled", "enabled")):
-            if k in body:
-                patch[dst] = body[k]
-    if "interval_minutes" in patch or "daily_time" in patch or patch.get("enabled") is True:
-        patch["next_run_at"] = compute_next_run(int(patch.get("interval_minutes") or 0), str(patch.get("daily_time") or ""))
-    updated = update_schedule(schedule_id, **patch)
-    return updated if updated else _err("not found", 404)
-
-
-@app.delete("/schedules/{schedule_id}")
-async def schedules_delete(schedule_id: str):
-    return {"ok": True} if delete_schedule(schedule_id) else _err("not found", 404)
-
-
-@app.post("/schedules/{schedule_id}/run")
-async def schedules_run(schedule_id: str):
-    try:
-        return await execute_schedule(schedule_id, _run_scheduled_job)
-    except KeyError:
-        return _err("not found", 404)
-
-
-@app.get("/inbox")
-async def inbox_get(limit: int = 80):
-    items = list_inbox(limit)
-    return {"items": items, "unread": sum(1 for x in items if x.get("unread"))}
-
-
-@app.patch("/inbox/{item_id}")
-async def inbox_patch(item_id: str, request: Request):
-    body = await request.json()
-    return {"ok": True} if mark_inbox_read(item_id, unread=bool((body or {}).get("unread", False))) else _err("not found", 404)
-
-
-@app.delete("/inbox/{item_id}")
-async def inbox_delete(item_id: str):
-    return {"ok": True} if delete_inbox_item(item_id) else _err("not found", 404)
-
-
-@app.get("/codex/account")
-async def codex_account():
-    return await codex_account_state()
-
-
-@app.post("/codex/login")
-async def codex_login():
-    try:
-        return await start_chatgpt_login()
-    except ProviderError as exc:
-        return _err(str(exc), 503)
+    return {"ok": True} if delete_session(user["id"], session_id) else _err("not found", 404)
 
 
 async def cancel_control(control: RunControl) -> None:
@@ -411,53 +280,47 @@ async def cancel_control(control: RunControl) -> None:
             await asyncio.shield(control.task)
 
 
-@app.get("/runs/{run_id}")
-async def run_get(run_id: str):
-    row = get_run(run_id)
+@app.get("/api/runs/{run_id}")
+async def run_get(run_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    row = get_run(user["id"], run_id)
     if not row:
         return _err("not found", 404)
     control = ACTIVE_RUNS.get(run_id)
     return {**row, "status": control.status if control else row["status"]}
 
 
-@app.post("/runs/{run_id}/cancel")
-async def run_cancel(run_id: str):
-    if not get_run(run_id):
+@app.post("/api/runs/{run_id}/cancel")
+async def run_cancel(run_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not get_run(user["id"], run_id):
         return _err("not found", 404)
-    if control := ACTIVE_RUNS.get(run_id):
+    if (control := ACTIVE_RUNS.get(run_id)) and control.user_id == user["id"]:
         await cancel_control(control)
-    row = get_run(run_id)
+    row = get_run(user["id"], run_id)
     return {"ok": True, "status": row["status"] if row else "cancelled"}
 
 
-@app.post("/runs/{run_id}/steer")
+@app.post("/api/runs/{run_id}/steer")
 async def run_steer(run_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
     body = await request.json()
     text = str((body or {}).get("text") or "").strip()
     control = ACTIVE_RUNS.get(run_id)
     if not text:
         return _err("text required", 400)
-    if not control or not control.push_steer(text):
+    if not control or control.user_id != user["id"] or not control.push_steer(text):
         return _err("run not active", 409)
     return {"ok": True}
 
 
-@app.post("/runs/{run_id}/approvals/{approval_id}")
-async def run_approve(run_id: str, approval_id: str, request: Request):
-    try:
-        body = await request.json()
-    except Exception:
-        return _err("invalid JSON", 400)
-    if not isinstance(body, dict) or not isinstance(body.get("approved"), bool):
-        return _err("approved must be boolean", 400)
-    scope = str(body.get("scope") or "once")
-    control = ACTIVE_RUNS.get(run_id)
-    if not control or not control.resolve(approval_id, body["approved"], scope=scope):
-        return _err("approval no longer pending", 409)
-    return {"ok": True}
-
-
-def run_ndjson(envelope: dict, session_id: str, run_id: str):
+def run_ndjson(envelope: dict, user_id: str, session_id: str, run_id: str):
     queue: asyncio.Queue = asyncio.Queue()
     DONE = object()
     text_parts: list[str] = []
@@ -476,10 +339,8 @@ def run_ndjson(envelope: dict, session_id: str, run_id: str):
             thinking_parts.append(str(event.get("text") or ""))
         elif etype == "tool" and str(event.get("text") or "") == "done":
             tool_parts.append({
-                "name": str(event.get("name") or "tool"),
-                "state": "done",
-                "args": event.get("args") or {},
-                "preview": str(event.get("preview") or "")[:240],
+                "name": str(event.get("name") or "tool"), "state": "done",
+                "args": event.get("args") or {}, "preview": str(event.get("preview") or "")[:240],
                 "output": str(event.get("output") or event.get("preview") or "")[:6000],
             })
         await queue.put(json.dumps(event, ensure_ascii=False) + "\n")
@@ -488,10 +349,7 @@ def run_ndjson(envelope: dict, session_id: str, run_id: str):
         with suppress(Exception):
             await queue.put(json.dumps(event, ensure_ascii=False) + "\n")
 
-    wd_raw = str(envelope.get("workingDir") or "").strip()
-    wd = Path(wd_raw).expanduser().resolve() if wd_raw else None
-    perm = str(envelope.get("permissionMode") or "strict")
-    control = RunControl(run_id, session_id, emit, working_dir=wd, permission_mode=perm)
+    control = RunControl(run_id, session_id, user_id, emit)
     ACTIVE_RUNS[run_id] = control
 
     async def worker():
@@ -503,34 +361,30 @@ def run_ndjson(envelope: dict, session_id: str, run_id: str):
                 raise asyncio.CancelledError
             async with RUN_SEMAPHORE:
                 control.status = "running"
-                provider = str((envelope.get("model") or {}).get("provider") or "default")
-                if provider == "codex-harness":
-                    await asyncio.wait_for(run_codex(envelope, emit), timeout=MAX_SECONDS)
-                else:
-                    await run_loop(MODEL_CLIENT, envelope, emit)
+                await run_loop(MODEL_CLIENT, envelope, emit)
         except asyncio.CancelledError:
             status, error = "cancelled", "cancelled"
             await emit_safe({"type": "cancelled", "runId": run_id, "sessionId": session_id})
             raise
         except (TimeoutError, asyncio.TimeoutError):
-            status, error = "timeout", PUBLIC_TIMEOUT_ERROR
-            await emit_safe({"type": "error", "text": PUBLIC_TIMEOUT_ERROR})
+            status, error = "timeout", settings.PUBLIC_TIMEOUT_ERROR
+            await emit_safe({"type": "error", "text": settings.PUBLIC_TIMEOUT_ERROR})
         except ProviderError as exc:
-            status, error = "error", str(exc)[:200]
-            await emit_safe({"type": "error", "text": PUBLIC_ENGINE_ERROR, "meta": {"detail": error}})
+            status, error = "error", str(exc)[:240]
+            await emit_safe({"type": "error", "text": str(exc)[:240]})
         except Exception as exc:
             status, error = "error", str(exc)[:200]
-            await emit_safe({"type": "error", "text": PUBLIC_ENGINE_ERROR})
+            await emit_safe({"type": "error", "text": settings.PUBLIC_ENGINE_ERROR})
         finally:
             try:
                 full = "".join(text_parts).strip()
                 saved = (full + ("\n\n（已停止）" if status == "cancelled" else "")) if full else ("（已停止）" if status == "cancelled" else (f"（失败）{error}" if error else ""))
                 if saved:
-                    add_message(session_id, "assistant", saved, thinking="".join(thinking_parts), tools=list(tool_parts))
+                    add_message(user_id, session_id, "assistant", saved, thinking="".join(thinking_parts), tools=list(tool_parts), citations=list(control.citations))
                 finish_run(run_id, status, duration_ms=int((time.monotonic() - t0) * 1000), error=error)
             except Exception:
                 status = "error"
-                await emit_safe({"type": "error", "text": "任务记录保存失败，请检查本机存储。"})
+                await emit_safe({"type": "error", "text": "任务记录保存失败。"})
             finally:
                 control.status = status
                 control.finished.set()
@@ -553,16 +407,11 @@ def run_ndjson(envelope: dict, session_id: str, run_id: str):
     return stream()
 
 
-def _last_user_text(messages) -> str:
-    for m in reversed(messages if isinstance(messages, list) else []):
-        if isinstance(m, dict) and m.get("role") == "user" and (text := str(m.get("content") or "").strip()):
-            return text
-    return ""
-
-
-@app.post("/runs")
-@app.post("/chat")
-async def runs(request: Request):
+@app.post("/api/chat")
+async def chat_endpoint(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
     try:
         body = await request.json()
     except Exception as exc:
@@ -571,71 +420,477 @@ async def runs(request: Request):
         return _err("expected object", 400)
 
     providers = all_providers()
-    allowed_providers = set(LOOP_PROVIDERS) | set(providers.keys())
-    provider_key = str((body.get("model") if isinstance(body.get("model"), dict) else {}).get("provider") or "") or "default"
-    if provider_key not in allowed_providers:
-        return _err(f"unsupported provider: {provider_key}", 400)
+    provider_key = str((body.get("model") if isinstance(body.get("model"), dict) else {}).get("provider") or "") or "auto"
+    if provider_key not in providers:
+        return _err(f"不支持的模型通道: {provider_key}", 400)
+
     session_id = str(body.get("sessionId") or "").strip()
-    session_obj = get_session(session_id) if session_id else None
-    if session_id and not session_obj:
+    if session_id and not get_session(user["id"], session_id):
         return _err("session not found", 404)
-    if any(c.session_id == session_id and not c.finished.is_set() for c in ACTIVE_RUNS.values()):
-        return _err("session has an active run", 409)
+    if any(c.session_id == session_id and c.user_id == user["id"] and not c.finished.is_set() for c in ACTIVE_RUNS.values()):
+        return _err("该会话有任务正在执行中", 409)
 
     attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
     regenerate = bool(body.get("regenerate"))
-    user_text = _last_user_text(body.get("messages")) or str(body.get("prompt") or "").strip()
-    working_dir = str(body.get("workingDir") or (session_obj or {}).get("working_dir") or "").strip()
-    permission_mode = str(body.get("permissionMode") or (session_obj or {}).get("permission_mode") or load_config().get("permissionMode") or "strict").strip()
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    user_text = next((str(m.get("content") or "").strip() for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()), "") or str(body.get("prompt") or "").strip()
 
     if regenerate:
         if not session_id:
             return _err("nothing to regenerate", 400)
-        user_text = user_text or _last_user_text(list_messages(session_id, limit=50))
+        if not user_text:
+            hist = list_messages(user["id"], session_id, limit=50)
+            user_text = next((str(m.get("content") or "").strip() for m in reversed(hist) if m.get("role") == "user" and str(m.get("content") or "").strip()), "")
         if not user_text:
             return _err("nothing to regenerate", 400)
-        pop_trailing_assistants(session_id)
+        pop_trailing_assistants(user["id"], session_id)
     else:
         if not user_text and not attachments:
-            return _err("empty messages", 400)
+            return _err("消息不能为空", 400)
         if not session_id:
-            session_obj = create_session(working_dir=working_dir, permission_mode=permission_mode, provider=provider_key)
-            session_id = session_obj["id"]
-        add_message(session_id, "user", user_text or "（发送了附件）", attachments=attachments)
+            session_id = create_session(user["id"], provider=provider_key)["id"]
+        add_message(user["id"], session_id, "user", user_text or "（发送了附件）", attachments=attachments)
 
-    cfg = providers.get(provider_key) or providers["default"]
-    run_id = create_run(session_id, provider_key, cfg["model"])
+    cfg = providers[provider_key]
+    run_id = create_run(user["id"], session_id, provider_key, cfg["model"])
     envelope = {
-        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "moss-desktop-0.2"},
-        "sessionId": session_id, "workingDir": working_dir, "permissionMode": permission_mode,
-        "attachments": attachments, "intent": "normal", "lang": str(body.get("lang") or "zh"),
+        "metadata": {"requestId": str(uuid.uuid4()), "protocolVersion": "dingyuanying-cloud-1.0"},
+        "userId": user["id"], "sessionId": session_id, "attachments": attachments, "intent": "normal", "lang": "zh",
         "model": {"model": cfg["model"], "provider": provider_key},
         "messages": [{"role": "user", "content": user_text}],
         "context": {"regenerate": regenerate},
     }
     return StreamingResponse(
-        run_ndjson(envelope, session_id, run_id),
+        run_ndjson(envelope, user["id"], session_id, run_id),
         media_type="application/x-ndjson; charset=utf-8",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Moss-Session-Id": session_id, "X-Moss-Run-Id": run_id},
+        headers={"Cache-Control": "no-cache, no-transform", "X-Ding-Session-Id": session_id, "X-Ding-Run-Id": run_id},
     )
 
 
-@app.get("/")
-async def root():
-    return Response(content="moss chassis ok\n", media_type="text/plain; charset=utf-8")
+# ---------------------------------------------------------------- Memory, Skills, Knowledge, Competitors
+
+
+@app.get("/api/memory")
+async def memory_get(request: Request, q: str = "", kind: str = ""):
+    user = _current_user(request)
+    return {"memory": list_memory(user["id"], query=q, kind=kind)} if user else _err("unauthorized", 401)
+
+
+@app.post("/api/memory")
+async def memory_post(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    content = str((body or {}).get("content") or "").strip()
+    if not content:
+        return _err("empty content", 400)
+    return upsert_memory(user["id"], content, str((body or {}).get("kind") or "preference"))
+
+
+@app.delete("/api/memory/{mid}")
+async def memory_del(mid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    return {"ok": True} if delete_memory(user["id"], mid) else _err("not found", 404)
+
+
+@app.get("/api/skills")
+async def skills_get(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    return {"skills": [{k: s[k] for k in ("name", "description", "source")} for s in discover_skills()]}
+
+
+@app.get("/api/knowledge")
+async def knowledge_get(request: Request, status: str = "", category: str = "", q: str = ""):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    effective_status = status if _require_editor(user) else (status or "approved")
+    return {"items": list_knowledge(status=effective_status, category=category, query=q)}
+
+
+@app.post("/api/knowledge")
+async def knowledge_post(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    title = str((body or {}).get("title") or "").strip()
+    content = str((body or {}).get("content") or "").strip()
+    if not title or not content:
+        return _err("标题和内容不能为空", 400)
+    status = "approved" if _require_editor(user) else "draft"
+    return create_knowledge(
+        title, content,
+        category=str((body or {}).get("category") or "methodology"),
+        source=str((body or {}).get("source") or ""),
+        tags=(body or {}).get("tags") if isinstance((body or {}).get("tags"), list) else [],
+        status=status, author_id=user["id"], approved_by=user["id"] if status == "approved" else "",
+    )
+
+
+@app.patch("/api/knowledge/{kid}")
+async def knowledge_patch(kid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可审核或编辑知识库", 403)
+    body = await request.json()
+    patch = dict(body or {})
+    if patch.get("status") == "approved":
+        patch["approved_by"] = user["id"]
+    updated = update_knowledge(kid, **patch)
+    return updated if updated else _err("not found", 404)
+
+
+@app.delete("/api/knowledge/{kid}")
+async def knowledge_del(kid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可删除知识库条目", 403)
+    return {"ok": True} if delete_knowledge(kid) else _err("not found", 404)
+
+
+@app.get("/api/competitors")
+async def competitors_get(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    return {"competitors": list_competitors()}
+
+
+@app.post("/api/competitors")
+async def competitors_post(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    name = str((body or {}).get("name") or "").strip()
+    if not name:
+        return _err("竞品名称不能为空", 400)
+    return upsert_competitor(name, **(body or {}))
+
+
+@app.delete("/api/competitors/{cid}")
+async def competitors_del(cid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可删除竞品档案", 403)
+    return {"ok": True} if delete_competitor(cid) else _err("not found", 404)
+
+
+# ---------------------------------------------------------------- Intel Pipeline, Sources, Safety Gate
+
+
+@app.get("/api/sources")
+async def sources_get(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    return {"sources": list_sources()}
+
+
+@app.post("/api/sources")
+async def sources_post(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可维护信息源", 403)
+    body = await request.json()
+    name = str((body or {}).get("name") or "").strip()
+    url = str((body or {}).get("url") or "").strip()
+    if not name or not url:
+        return _err("信息源名称和 URL 不能为空", 400)
+    return create_source(name, url, kind=str((body or {}).get("kind") or "rss"), keywords=(body or {}).get("keywords") or [])
+
+
+@app.patch("/api/sources/{sid}")
+async def sources_patch(sid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可修改信息源", 403)
+    updated = update_source(sid, **(await request.json() or {}))
+    return updated if updated else _err("not found", 404)
+
+
+@app.delete("/api/sources/{sid}")
+async def sources_del(sid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可删除信息源", 403)
+    return {"ok": True} if delete_source(sid) else _err("not found", 404)
+
+
+@app.get("/api/intel")
+async def intel_get(request: Request, review_status: str = "", severity: str = "", q: str = ""):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    effective = review_status if _require_editor(user) else (review_status or "published")
+    return {"insights": list_intel_insights(review_status=effective, severity=severity, query=q)}
+
+
+@app.post("/api/intel/ingest")
+async def intel_ingest(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    title = str((body or {}).get("title") or "").strip()
+    content = str((body or {}).get("content") or "").strip()
+    if not title or not content:
+        return _err("标题和正文不能为空", 400)
+    return await ingest_single_intel(
+        MODEL_CLIENT, title=title, content=content,
+        url=str((body or {}).get("url") or ""), source_name=str((body or {}).get("sourceName") or "手工录入"),
+    )
+
+
+@app.post("/api/intel/run")
+async def intel_run(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    return await run_intel_pipeline(MODEL_CLIENT, user_id=user["id"])
+
+
+@app.post("/api/intel/brief")
+async def intel_brief(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    content = format_morning_brief()
+    item = create_inbox_item(user["id"], f"市场情报简报 · {time.strftime('%Y-%m-%d')}", content, kind="intel_brief")
+    return {"ok": True, "item": item}
+
+
+@app.patch("/api/intel/{insight_id}/review")
+async def intel_review(insight_id: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可审核情报", 403)
+    body = await request.json()
+    try:
+        updated = update_intel_review(insight_id, str((body or {}).get("reviewStatus") or ""))
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    return updated if updated else _err("not found", 404)
+
+
+@app.post("/api/safety-check")
+async def safety_check(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    body = await request.json()
+    return run_safety_gate(
+        str((body or {}).get("text") or ""),
+        citations=(body or {}).get("citations"),
+        source_text=str((body or {}).get("sourceText") or ""),
+        require_citation=bool((body or {}).get("requireCitation", False)),
+    )
+
+
+# ---------------------------------------------------------------- Schedules, Inbox, Settings
+
+
+@app.get("/api/schedules")
+async def schedules_get(request: Request):
+    user = _current_user(request)
+    return {"schedules": list_schedules(user["id"])} if user else _err("unauthorized", 401)
+
+
+@app.post("/api/schedules")
+async def schedules_post(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    title = str((body or {}).get("title") or "").strip()
+    job_type = str((body or {}).get("jobType") or "chat").strip()
+    prompt = str((body or {}).get("prompt") or ("定时运行市场情报管线并输出晨报" if job_type == "intel_pipeline" else "")).strip()
+    if not title or not prompt:
+        return _err("标题和指令不能为空", 400)
+    interval = int((body or {}).get("intervalMinutes") or 0)
+    daily = str((body or {}).get("dailyTime") or "").strip()
+    return create_schedule(
+        user["id"], title, prompt, job_type=job_type,
+        provider=str((body or {}).get("provider") or "auto"),
+        interval_minutes=interval, daily_time=daily, enabled=bool((body or {}).get("enabled", True)),
+        next_run_at=compute_next_run(interval, daily),
+    )
+
+
+@app.patch("/api/schedules/{sid}")
+async def schedules_patch(sid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    patch = {}
+    for k, dst in (("title", "title"), ("prompt", "prompt"), ("jobType", "job_type"), ("provider", "provider"), ("intervalMinutes", "interval_minutes"), ("dailyTime", "daily_time"), ("enabled", "enabled")):
+        if isinstance(body, dict) and k in body:
+            patch[dst] = body[k]
+    if "interval_minutes" in patch or "daily_time" in patch or patch.get("enabled") is True:
+        patch["next_run_at"] = compute_next_run(int(patch.get("interval_minutes") or 0), str(patch.get("daily_time") or ""))
+    updated = update_schedule(sid, user["id"], **patch)
+    return updated if updated else _err("not found", 404)
+
+
+@app.delete("/api/schedules/{sid}")
+async def schedules_del(sid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    return {"ok": True} if delete_schedule(user["id"], sid) else _err("not found", 404)
+
+
+@app.post("/api/schedules/{sid}/run")
+async def schedules_run(sid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    try:
+        return await execute_schedule(sid, _run_scheduled_job, user_id=user["id"])
+    except KeyError:
+        return _err("not found", 404)
+
+
+@app.get("/api/inbox")
+async def inbox_get(request: Request, limit: int = 80):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    items = list_inbox(user["id"], limit)
+    return {"items": items, "unread": sum(1 for x in items if x.get("unread"))}
+
+
+@app.patch("/api/inbox/{iid}")
+async def inbox_patch(iid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    body = await request.json()
+    return {"ok": True} if mark_inbox_read(user["id"], iid, unread=bool((body or {}).get("unread", False))) else _err("not found", 404)
+
+
+@app.delete("/api/inbox/{iid}")
+async def inbox_del(iid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    return {"ok": True} if delete_inbox_item(user["id"], iid) else _err("not found", 404)
+
+
+@app.get("/api/settings")
+async def settings_get(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    return {"settings": public_config()}
+
+
+@app.put("/api/settings")
+async def settings_put(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可修改全局设置", 403)
+    return {"settings": public_config(save_config(await request.json() or {}))}
+
+
+@app.post("/api/settings/providers")
+async def settings_provider_upsert(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if user["role"] != "admin":
+        return _err("仅管理员可配置模型 API Key", 403)
+    body = await request.json()
+    try:
+        return {"settings": upsert_custom_provider(str((body or {}).get("id") or ""), body or {})}
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+
+@app.delete("/api/settings/providers/{pid}")
+async def settings_provider_del(pid: str, request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if user["role"] != "admin":
+        return _err("仅管理员可删除模型通道", 403)
+    return {"settings": delete_custom_provider(pid)}
+
+
+@app.get("/api/soul")
+async def soul_get(request: Request):
+    if not _current_user(request):
+        return _err("unauthorized", 401)
+    text, path = read_soul_text()
+    return {"content": text, "path": path}
+
+
+@app.put("/api/soul")
+async def soul_put(request: Request):
+    user = _current_user(request)
+    if not user:
+        return _err("unauthorized", 401)
+    if not _require_editor(user):
+        return _err("仅主编/管理员可编辑 SOUL", 403)
+    try:
+        path = save_soul_text(str((await request.json() or {}).get("content") or ""))
+        return {"ok": True, "path": path}
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+
+# ---------------------------------------------------------------- Cloud Web SPA Static Hosting
+
+
+@app.get("/api/cron/intel")
+@app.post("/api/cron/intel")
+async def cron_intel(request: Request):
+    """Vercel Cron 定时巡检入口（需配置 CRON_SECRET 并携带 Bearer 校验）。"""
+    if not settings.CRON_SECRET:
+        return _err("未配置 CRON_SECRET，已禁用定时触发入口", 503)
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header != f"Bearer {settings.CRON_SECRET}":
+        return _err("unauthorized", 401)
+    users = list_users()
+    admin = next((u for u in users if u.get("role") == "admin"), users[0] if users else None)
+    stats = await run_intel_pipeline(MODEL_CLIENT, user_id=admin["id"] if admin else "")
+    return {"ok": True, "stats": stats}
+
+
+@app.get("/{full_path:path}")
+async def spa_serve(full_path: str):
+    if full_path.startswith("api/"):
+        return _err("not found", 404)
+    dist = settings.WEB_DIST_DIR.resolve()
+    if dist.is_dir():
+        candidate = (dist / full_path).resolve()
+        if full_path and str(candidate).startswith(str(dist)) and candidate.is_file():
+            return FileResponse(candidate)
+        index = dist / "index.html"
+        if index.is_file():
+            return FileResponse(index)
+    return Response(content="Ding Yuanying Cloud Agent API is running. Build apps/web to serve the Web UI.\n", media_type="text/plain; charset=utf-8")
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", PORT))
-    listener.listen(128)
-    listener.setblocking(False)
-    print("MOSS_READY " + json.dumps({"port": listener.getsockname()[1], "instanceId": INSTANCE_ID}), flush=True)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="info", timeout_graceful_shutdown=5))
-    try:
-        asyncio.run(server.serve(sockets=[listener]))
-    finally:
-        listener.close()
+    uvicorn.run(app, host=settings.HOST, port=settings.PORT, log_level="info", timeout_graceful_shutdown=5)
